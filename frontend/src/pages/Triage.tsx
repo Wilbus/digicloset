@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api } from '../api/client'
 import { CATEGORY_LABELS, CATEGORY_ORDER, type Category, type Item } from '../api/types'
@@ -8,6 +8,8 @@ import PhotoPreview from '../components/PhotoPreview'
 /** One photo awaiting a slot and a name. */
 interface Card {
   key: string
+  /** True when the card is a draft the server already knows -- then key IS the item id. */
+  fromServer?: boolean
   itemId?: string
   localUrl?: string
   serverUrl?: string
@@ -30,7 +32,6 @@ export default function Triage() {
   const [nameDraft, setNameDraft] = useState('')
   const [gridMode, setGridMode] = useState(false)
   const [selected, setSelected] = useState<Set<string>>(new Set())
-  const flushed = useRef<Set<string>>(new Set())
 
   useEffect(() => uploadQueue.subscribe(setUploads), [])
 
@@ -42,11 +43,12 @@ export default function Triage() {
       .catch(() => undefined)
   }, [])
 
-  const cards: Card[] = useMemo(() => {
+  const allCards: Card[] = useMemo(() => {
     const fromUploads = uploads
       .filter((u) => u.state !== 'error')
       .map((u) => ({
         key: u.key,
+        fromServer: false,
         itemId: u.itemId,
         localUrl: u.previewUrl,
         serverUrl: u.itemId ? api.imageUrl(u.itemId, 'white') : undefined,
@@ -58,6 +60,7 @@ export default function Triage() {
       .filter((d) => !seen.has(d.id))
       .map((d) => ({
         key: d.id,
+        fromServer: true,
         itemId: d.id,
         // A draft whose cutout failed still has its original to show.
         serverUrl: api.imageUrl(d.id, d.error ? 'original' : 'white'),
@@ -65,33 +68,40 @@ export default function Triage() {
         failed: Boolean(d.error),
       }))
 
-    return [...fromUploads, ...fromServer].filter((c) => !decisions[c.key])
-  }, [uploads, drafts, decisions])
+    return [...fromUploads, ...fromServer]
+  }, [uploads, drafts])
 
-  // Apply decisions as soon as the server has given the photo an id. A tap made
-  // while the bytes were still uploading is honoured the moment it lands.
-  useEffect(() => {
-    for (const [key, decision] of Object.entries(decisions)) {
-      if (flushed.current.has(key)) continue
-      const itemId = uploads.find((u) => u.key === key)?.itemId ?? (key.includes('-') ? key : undefined)
-      if (!itemId) continue
-      flushed.current.add(key)
-      api
-        .updateItem(itemId, { category: decision.category, ...(decision.name ? { name: decision.name } : {}) })
-        .catch(() => flushed.current.delete(key))
-    }
-  }, [decisions, uploads])
+  const cards = useMemo(
+    () => allCards.filter((c) => !decisions[c.key]),
+    [allCards, decisions],
+  )
+
+
 
   const current = cards[Math.min(index, Math.max(0, cards.length - 1))]
 
   const decide = useCallback(
     (category: Category, name?: string) => {
-      if (!current) return
-      setDecisions((prev) => ({ ...prev, [current.key]: { category, name: name?.trim() || undefined } }))
+      // The target is resolved inside the updater, against the freshest
+      // decisions -- never against a `current` captured at render time. Two
+      // taps landing before React re-renders would otherwise both resolve to
+      // the same photo: the first assignment is overwritten and the second
+      // photo is never filed at all. Tapping through a batch quickly is the
+      // whole point of this screen, so that has to hold under a fast thumb.
+      setDecisions((prev) => {
+        const target = allCards.find((c) => !prev[c.key])
+        if (!target) return prev
+        const decision = { category, name: name?.trim() || undefined }
+        // Handed to the upload queue rather than filed from here: this page is
+        // allowed to unmount before a slow upload returns its id.
+        if (target.fromServer) uploadQueue.decideExisting(target.key, decision)
+        else uploadQueue.decide(target.key, decision)
+        return { ...prev, [target.key]: decision }
+      })
       setNameDraft('')
       setIndex(0) // cards shrink as they are decided; stay at the front
     },
-    [current],
+    [allCards],
   )
 
   const totalUploaded = uploads.filter((u) => u.state === 'done').length
@@ -106,7 +116,12 @@ export default function Triage() {
 
   function assignSelected(category: Category) {
     const next: Record<string, Decision> = {}
-    selected.forEach((key) => { next[key] = { category } })
+    selected.forEach((key) => {
+      next[key] = { category }
+      const card = allCards.find((c) => c.key === key)
+      if (card?.fromServer) uploadQueue.decideExisting(key, { category })
+      else uploadQueue.decide(key, { category })
+    })
     setDecisions((prev) => ({ ...prev, ...next }))
     setSelected(new Set())
   }

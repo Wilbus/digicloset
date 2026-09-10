@@ -3,6 +3,15 @@ import { defineConfig, devices } from '@playwright/test'
 export default defineConfig({
   testDir: './tests',
   timeout: 90_000,
+  // One at a time, deliberately.
+  //
+  // The server runs exactly ONE background image worker (WORKER_THREADS=1,
+  // because bria needs ~9GB per concurrent job), so every spec's cutouts go
+  // through the same queue. Parallel browser workers therefore buy no speed --
+  // the bottleneck is server-side and shared -- while multiplying the load on
+  // it enough to make interactions flaky. Serialised, the whole suite runs in
+  // about a minute; at two workers it fails.
+  workers: 1,
   // Phone-shaped by default: that is the primary client, and several of the
   // things that break (viewport units, safe areas, file pickers) only break
   // there.

@@ -6,7 +6,8 @@
  * through the cards. XMLHttpRequest rather than fetch, because it is still the
  * only way to get real per-file progress events.
  */
-import type { Item } from './types'
+import { api } from './client'
+import type { Category, Item } from './types'
 
 // More than a few parallel uploads saturates a cell link and slows every one
 // of them down, including the photo the user is currently looking at.
@@ -49,12 +50,28 @@ export interface Upload {
   error?: string
 }
 
+/** A slot (and optional name) the user picked, waiting to reach the server. */
+export interface Decision {
+  category: Category
+  name?: string
+}
+
 type Listener = (uploads: Upload[]) => void
 
 export class UploadQueue {
   private uploads: Upload[] = []
   private listeners = new Set<Listener>()
   private active = 0
+
+  // Decisions live HERE, not in the triage page, because the page is allowed to
+  // go away before they land. Tapping through a batch is deliberately faster
+  // than uploading it, and the screen invites you to leave the moment the last
+  // card is sorted -- so a decision whose upload has not yet returned its id
+  // would be abandoned on unmount, leaving the photo an un-filed draft. This
+  // survives navigation.
+  private decisions = new Map<string, Decision>()
+  private filed = new Set<string>()
+  private filing = new Set<string>()
 
   subscribe(fn: Listener): () => void {
     this.listeners.add(fn)
@@ -86,6 +103,64 @@ export class UploadQueue {
     return added
   }
 
+  /**
+   * Record the slot chosen for an upload, and file it as soon as it has an id.
+   *
+   * ``key`` is the upload's CLIENT key, not the server's item id -- the two are
+   * both UUIDs and must never be conflated.
+   */
+  decide(key: string, decision: Decision) {
+    this.decisions.set(key, decision)
+    void this.flush()
+  }
+
+  /** Record a slot for an item the server already knows about (a resumed draft). */
+  decideExisting(itemId: string, decision: Decision) {
+    this.decisions.set(itemId, decision)
+    void this.flush(itemId)
+  }
+
+  /** Decisions still waiting on the network. */
+  pending(): number {
+    return [...this.decisions.keys()].filter((k) => !this.filed.has(k)).length
+  }
+
+  private itemIdFor(key: string): string | undefined {
+    const upload = this.uploads.find((u) => u.key === key)
+    if (upload) return upload.itemId
+    // No upload under that key: it was a draft already on the server, whose
+    // card key IS its item id.
+    return key
+  }
+
+  private async flush(only?: string) {
+    for (const [key, decision] of this.decisions) {
+      if (only && key !== only) continue
+      if (this.filed.has(key) || this.filing.has(key)) continue
+      const itemId = this.itemIdFor(key)
+      if (!itemId) continue // still uploading; retried when the id arrives
+
+      this.filing.add(key)
+      try {
+        await api.updateItem(itemId, {
+          category: decision.category,
+          ...(decision.name ? { name: decision.name } : {}),
+        })
+        this.filed.add(key)
+      } catch {
+        // Left unfiled; retried on the next upload event or decide() call. A
+        // permanently failed one stays a draft, which the closet surfaces as
+        // "still to sort" rather than losing the photo.
+      } finally {
+        this.filing.delete(key)
+        // Subscribers derive "is anything still outstanding" from pending(),
+        // which changes here without any upload event of its own. Without this
+        // the closet would keep polling forever after the last item landed.
+        this.emit()
+      }
+    }
+  }
+
   retry(key: string) {
     const upload = this.uploads.find((u) => u.key === key)
     if (upload && upload.state === 'error') {
@@ -99,8 +174,11 @@ export class UploadQueue {
   /** Release blob URLs for finished uploads; called when triage is done. */
   clearCompleted() {
     this.uploads = this.uploads.filter((u) => {
-      if (u.state === 'done') {
+      // Keep any upload whose decision is still in flight: dropping it would
+      // lose the only mapping from its key to its server id.
+      if (u.state === 'done' && (!this.decisions.has(u.key) || this.filed.has(u.key))) {
         URL.revokeObjectURL(u.previewUrl)
+        this.decisions.delete(u.key)
         return false
       }
       return true
@@ -130,6 +208,8 @@ export class UploadQueue {
       upload.itemId = item.id
       upload.state = 'done'
       upload.progress = 1
+      // The id has just arrived: file anything already decided for it.
+      void this.flush(upload.key)
     } catch (err) {
       if (upload.attempts < MAX_ATTEMPTS) {
         // Exponential backoff: a flaky cell connection usually recovers.

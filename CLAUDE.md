@@ -112,6 +112,29 @@ Consequences worth knowing:
 - e2e timing depends on all this: the closet shows an item as soon as it is
   FILED, with a "Cutting out..." badge, while the builder only offers items
   whose cutout has FINISHED. Any helper that waits on a name alone is racing.
+- The e2e suite runs `workers: 1`. Parallel browser workers buy nothing --
+  every spec's cutouts queue behind the same single server worker -- and the
+  extra load makes interactions flaky.
+
+## Triage: the decision path
+
+Tapping a slot is meant to outrun the network, which makes the handoff subtle:
+
+- A decision is held by the **upload queue**, not the Triage page. The screen
+  invites you to leave the moment the last card is sorted ("All sorted" -> "Go
+  to closet"), so a decision whose upload has not yet returned its id would be
+  abandoned on unmount and the photo left an un-filed draft.
+- An upload's card key is a CLIENT uuid; a resumed draft's card key IS its item
+  id. Both are uuids. Never infer which from the key's shape -- `Card.fromServer`
+  says so explicitly. Getting this wrong PATCHes /api/items/<upload-key>, 404s,
+  and silently loses the photo.
+- `decide()` resolves its target inside the state updater, against the freshest
+  decisions -- never a `current` captured at render time, or two quick taps both
+  land on the same photo.
+- The closet polls while `items.some(processing) || pendingUploads > 0`, and
+  refetches whenever that count changes. Both halves matter: arriving from
+  triage the first fetch often precedes the PATCHes, and the count reaching zero
+  is simultaneously when the last item appears and when the poll switches off.
 
 ## Container gotchas
 

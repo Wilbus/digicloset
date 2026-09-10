@@ -16,6 +16,9 @@ export default function Closet() {
   const [loading, setLoading] = useState(true)
   const [pickError, setPickError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  // Uploads still transferring, plus slots chosen in triage that have not
+  // reached the server yet.
+  const [pendingUploads, setPendingUploads] = useState(0)
 
   const refresh = useCallback(async () => {
     const [filed, all] = await Promise.all([
@@ -30,13 +33,42 @@ export default function Closet() {
 
   useEffect(() => { void refresh() }, [refresh])
 
-  // Cutouts finish asynchronously; poll only while something is actually
-  // in flight, then stop.
+  useEffect(
+    () =>
+      uploadQueue.subscribe((uploads) =>
+        setPendingUploads(
+          uploads.filter((u) => u.state === 'queued' || u.state === 'uploading').length +
+            uploadQueue.pending(),
+        ),
+      ),
+    [],
+  )
+
+  // Refetch whenever the outstanding count moves -- above all when it reaches
+  // zero. That is the instant the last item becomes visible AND the instant the
+  // poll above switches itself off, so without a fetch here the closet settles
+  // on the list it happened to hold one tick earlier: empty, and never
+  // corrected.
   useEffect(() => {
-    if (!items.some((i) => i.status === 'processing')) return
+    void refresh()
+  }, [pendingUploads, refresh])
+
+  // Cutouts finish asynchronously; poll only while something is actually in
+  // flight, then stop.
+  //
+  // "In flight" deliberately includes work that has not reached this list yet.
+  // Arriving from triage, the first fetch can easily land before the items are
+  // filed -- triage is meant to outrun the network, and background removal now
+  // takes seconds -- so the list comes back empty. Keying the poll off the
+  // items alone then stops it dead: an empty list has nothing 'processing',
+  // and the closet sits empty until a manual reload, as if the photos had been
+  // lost. So the upload queue's own outstanding work counts too.
+  useEffect(() => {
+    const busy = items.some((i) => i.status === 'processing') || pendingUploads > 0
+    if (!busy) return
     const t = setInterval(() => void refresh(), 2000)
     return () => clearInterval(t)
-  }, [items, refresh])
+  }, [items, pendingUploads, refresh])
 
   async function recut() {
     if (!confirm('Re-cut every item with the current background-removal model?')) return
