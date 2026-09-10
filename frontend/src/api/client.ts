@@ -1,4 +1,13 @@
-import type { Category, Item, LayoutRules, Outfit, OutfitItem, Person, Point, User } from './types'
+import type {
+  Category,
+  Item,
+  LayoutRules,
+  Outfit,
+  OutfitBody,
+  Person,
+  Point,
+  User,
+} from './types'
 
 export class ApiError extends Error {
   constructor(
@@ -32,6 +41,30 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new ApiError(resp.status, detail)
   }
   return resp.status === 204 ? (undefined as T) : resp.json()
+}
+
+/**
+ * Fetches an image and hands back a blob URL. The caller owns revocation.
+ *
+ * Separate from `request` because the body is bytes, not JSON -- but it unwraps
+ * errors the same way, so a failed render still surfaces the server's reason.
+ */
+async function blobRequest(path: string, init: RequestInit = {}): Promise<string> {
+  const resp = await fetch(path, {
+    credentials: 'include',
+    headers: init.body ? { 'Content-Type': 'application/json' } : {},
+    ...init,
+  })
+  if (!resp.ok) {
+    let detail = resp.statusText
+    try {
+      detail = (await resp.json()).detail ?? detail
+    } catch {
+      /* keep the status text */
+    }
+    throw new ApiError(resp.status, detail)
+  }
+  return URL.createObjectURL(await resp.blob())
 }
 
 export const api = {
@@ -105,10 +138,23 @@ export const api = {
   // --- outfits ------------------------------------------------------------
   listOutfits: () => request<Outfit[]>('/api/outfits'),
 
-  saveOutfit: (body: { name: string; person_photo_id?: string | null; items: OutfitItem[] }) =>
+  getOutfit: (id: string) => request<Outfit>(`/api/outfits/${id}`),
+
+  saveOutfit: (body: OutfitBody) =>
     request<Outfit>('/api/outfits', { method: 'POST', body: JSON.stringify(body) }),
 
+  updateOutfit: (id: string, body: OutfitBody) =>
+    request<Outfit>(`/api/outfits/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+
   deleteOutfit: (id: string) => request<void>(`/api/outfits/${id}`, { method: 'DELETE' }),
+
+  /** For <img src>: the browser's own cache and our ETag do the work. */
+  outfitRenderUrl: (id: string, variant: 'full' | 'thumb') =>
+    `/api/outfits/${id}/render/${variant}`,
+
+  /** For the lightbox, where a failure needs to say why. */
+  outfitRender: (id: string, variant: 'full' | 'thumb') =>
+    blobRequest(`/api/outfits/${id}/render/${variant}`),
 
   // --- preview ------------------------------------------------------------
   layoutRules: () => request<LayoutRules>('/api/layout-rules'),
@@ -119,21 +165,9 @@ export const api = {
    * Deliberately not mirrored client-side: the server owns the layout maths,
    * so a preview can never disagree with the outfit that gets saved.
    */
-  async preview(
+  preview: (
     kind: 'flatlay' | 'person',
     body: { item_ids: string[]; person_id?: string; overrides?: Record<string, object> },
-  ): Promise<string> {
-    const resp = await fetch(`/api/preview/${kind}`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    })
-    if (!resp.ok) {
-      let detail = resp.statusText
-      try { detail = (await resp.json()).detail ?? detail } catch { /* keep status */ }
-      throw new ApiError(resp.status, detail)
-    }
-    return URL.createObjectURL(await resp.blob())
-  },
+  ): Promise<string> =>
+    blobRequest(`/api/preview/${kind}`, { method: 'POST', body: JSON.stringify(body) }),
 }

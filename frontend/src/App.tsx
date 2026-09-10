@@ -3,6 +3,7 @@ import BottomNav from './components/BottomNav'
 import Builder from './pages/Builder'
 import Closet from './pages/Closet'
 import Login from './pages/Login'
+import Outfits from './pages/Outfits'
 import Persons from './pages/Persons'
 import Triage from './pages/Triage'
 import { SessionProvider, useSession } from './session'
@@ -28,6 +29,7 @@ function Shell() {
           <Route path="/" element={<Closet />} />
           <Route path="/triage" element={<Triage />} />
           <Route path="/build" element={<Builder />} />
+          <Route path="/outfits" element={<Outfits />} />
           <Route path="/me" element={<Persons />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>

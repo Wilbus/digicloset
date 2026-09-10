@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { api, ApiError } from '../api/client'
 import {
   CATEGORY_LABELS,
@@ -13,6 +14,10 @@ type Chosen = Partial<Record<Category, string>>
 type Override = { scale?: number; x?: number; y?: number }
 
 export default function Builder() {
+  const navigate = useNavigate()
+  const [params] = useSearchParams()
+  const editId = params.get('outfit')
+
   const [items, setItems] = useState<Item[]>([])
   const [people, setPeople] = useState<Person[]>([])
   const [chosen, setChosen] = useState<Chosen>({})
@@ -24,15 +29,86 @@ export default function Builder() {
   const [busy, setBusy] = useState(false)
   const [openSlot, setOpenSlot] = useState<Category | null>(null)
   const [tuning, setTuning] = useState<Category | null>(null)
+  const [name, setName] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [notices, setNotices] = useState<string[]>([])
   const lastUrl = useRef<string | null>(null)
 
   useEffect(() => {
-    void api.listItems().then((all) => setItems(all.filter((i) => i.status === 'ready')))
-    void api.listPersons().then((p) => {
-      setPeople(p)
-      setPersonId(p.find((x) => x.is_default)?.id ?? p[0]?.id ?? null)
+    let cancelled = false
+    void (async () => {
+      // One await for all three: an outfit stores its transforms per item id
+      // while this page keys them by category, so the mapping between them only
+      // exists once the item list has landed too.
+      const [all, photos, outfit] = await Promise.all([
+        api.listItems(),
+        api.listPersons(),
+        editId ? api.getOutfit(editId) : Promise.resolve(null),
+      ])
+      if (cancelled) return
+
+      const ready = all.filter((i) => i.status === 'ready')
+      const fallbackPerson = photos.find((x) => x.is_default)?.id ?? photos[0]?.id ?? null
+      setItems(ready)
+      setPeople(photos)
+
+      if (!outfit) {
+        setPersonId(fallbackPerson)
+        return
+      }
+
+      const nextChosen: Chosen = {}
+      const nextOverrides: Record<string, Override> = {}
+      for (const entry of outfit.items) {
+        const category = ready.find((i) => i.id === entry.item_id)?.category
+        if (!category) continue // deleted, or still processing
+        nextChosen[category] = entry.item_id
+        const tweak: Override = {}
+        if (entry.scale != null) tweak.scale = entry.scale
+        if (entry.x != null) tweak.x = entry.x
+        if (entry.y != null) tweak.y = entry.y
+        if (Object.keys(tweak).length) nextOverrides[category] = tweak
+      }
+
+      setName(outfit.name)
+      setChosen(nextChosen)
+      setOverrides(nextOverrides)
+
+      const dropped = outfit.items.length - Object.keys(nextChosen).length
+      const marked = photos.find((p) => p.id === outfit.person_photo_id && p.anchors)
+      if (marked) {
+        setMode('person')
+        setPersonId(marked.id)
+      } else {
+        // The photo picker only lists photos with anchors, so selecting an
+        // unmarked one would leave a blank select and a preview stuck at 409.
+        setPersonId(fallbackPerson)
+      }
+
+      setNotices([
+        // Saving is a full replace, so anything that could not be mapped back is
+        // about to be dropped for good. Say so before that happens.
+        ...(dropped
+          ? [
+              `${dropped} garment${dropped === 1 ? '' : 's'} in this outfit ` +
+                'no longer available, and will not be kept.',
+            ]
+          : []),
+        ...(outfit.person_photo_id && !marked
+          ? ['The photo this outfit used is gone, so it opens as a flat lay.']
+          : []),
+      ])
+    })().catch((err) => {
+      if (!cancelled) {
+        setLoadError(err instanceof ApiError ? err.message : 'Could not open this outfit')
+      }
     })
-  }, [])
+    return () => {
+      cancelled = true
+    }
+  }, [editId])
 
   const selectedIds = useMemo(
     () => CATEGORY_ORDER.map((c) => chosen[c]).filter((v): v is string => Boolean(v)),
@@ -95,14 +171,25 @@ export default function Builder() {
       const o = overrides[c] ?? {}
       return [{ item_id: id, scale: o.scale ?? null, x: o.x ?? null, y: o.y ?? null }]
     })
-    const name = prompt('Name this outfit', 'Untitled outfit')
-    if (!name) return
-    await api.saveOutfit({
-      name,
+    const body = {
+      name: name.trim() || 'Untitled outfit',
       person_photo_id: mode === 'person' ? personId : null,
       items: payload,
-    })
-    alert('Outfit saved')
+    }
+
+    setSaving(true)
+    // Deliberately not the `error` state: renderPreview clears that on every
+    // debounce tick, so a failure put there would vanish on the next nudge.
+    setSaveError(null)
+    try {
+      if (editId) await api.updateOutfit(editId, body)
+      else await api.saveOutfit(body)
+      navigate('/outfits')
+    } catch (err) {
+      setSaveError(err instanceof ApiError ? err.message : 'Could not save this outfit')
+    } finally {
+      setSaving(false)
+    }
   }
 
   const byCategory = (c: Category) => items.filter((i) => i.category === c)
@@ -110,7 +197,13 @@ export default function Builder() {
 
   return (
     <div className="stack">
-      <h1 style={{ margin: 0, fontSize: 22 }}>Build an outfit</h1>
+      <h1 style={{ margin: 0, fontSize: 22 }}>{editId ? 'Edit outfit' : 'Build an outfit'}</h1>
+
+      {loadError && <div className="error">{loadError}</div>}
+
+      {notices.map((n) => (
+        <div key={n} className="banner"><span>{n}</span></div>
+      ))}
 
       <div className="tabs">
         <button className={`tab ${mode === 'flatlay' ? 'active' : ''}`}
@@ -177,12 +270,22 @@ export default function Builder() {
                 </div>
               </div>
               <div className="row">
+                {/* Every slot's buttons read the same ("Add", "Change"), so the
+                    slot has to be in the accessible name to tell them apart. */}
                 {item && (
-                  <button className="chip" onClick={() => setTuning(tuning === c ? null : c)}>
+                  <button
+                    className="chip"
+                    aria-label={`Adjust ${CATEGORY_LABELS[c].toLowerCase()}`}
+                    onClick={() => setTuning(tuning === c ? null : c)}
+                  >
                     Adjust
                   </button>
                 )}
-                <button className="chip" onClick={() => setOpenSlot(openSlot === c ? null : c)}>
+                <button
+                  className="chip"
+                  aria-label={`${item ? 'Change' : 'Add'} ${CATEGORY_LABELS[c].toLowerCase()}`}
+                  onClick={() => setOpenSlot(openSlot === c ? null : c)}
+                >
                   {item ? 'Change' : 'Add'}
                 </button>
               </div>
@@ -240,9 +343,29 @@ export default function Builder() {
         </div>
       )}
 
-      <button className="btn btn-primary btn-block" disabled={!selectedIds.length} onClick={save}>
-        Save outfit
+      <input
+        value={name}
+        onChange={(e) => setName(e.target.value)}
+        placeholder="Untitled outfit"
+        aria-label="Outfit name"
+        enterKeyHint="done"
+      />
+
+      {saveError && <div className="error">{saveError}</div>}
+
+      <button
+        className="btn btn-primary btn-block"
+        disabled={!selectedIds.length || saving}
+        onClick={() => void save()}
+      >
+        {saving ? <span className="spinner" /> : editId ? 'Save changes' : 'Save outfit'}
       </button>
+
+      {editId && (
+        <button className="btn btn-block" onClick={() => navigate('/outfits')}>
+          Cancel
+        </button>
+      )}
     </div>
   )
 }

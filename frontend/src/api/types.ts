@@ -53,6 +53,13 @@ export interface OutfitItem {
   rotation?: number | null
 }
 
+/** The body both POST /api/outfits and PUT /api/outfits/{id} take. */
+export interface OutfitBody {
+  name: string
+  person_photo_id?: string | null
+  items: OutfitItem[]
+}
+
 export interface Outfit {
   id: string
   name: string

@@ -136,6 +136,16 @@ def test_verify_reports_an_orphan_file(auth_client, drain, settings):
     assert any("stray.jpg" in o for o in report.orphans)
 
 
+def test_cached_outfit_renders_are_not_orphans(auth_client, drain, settings):
+    """A render is derived from the outfit rows, so nothing references it."""
+    ids = seed(auth_client, drain, count=2)
+    outfit = auth_client.post("/api/outfits", json={"items": [{"item_id": i} for i in ids]}).json()
+    assert auth_client.get(f"/api/outfits/{outfit['id']}/render/full").status_code == 200
+
+    report = backup_mod.verify(auth_client.app_state.db, Storage(settings.data_dir))
+    assert report.ok, f"missing={report.missing} orphans={report.orphans}"
+
+
 def _rewrite_manifest(src, dest, patch: dict) -> None:
     import json
     import tempfile

@@ -1,31 +1,16 @@
 import { expect, test } from '@playwright/test'
+import { register, useNonSecureContext } from './helpers'
 
 /**
  * Browser tests for the phone upload path.
  *
- * These run against a NON-SECURE context on purpose. The app is served over
- * plain HTTP on a LAN address -- that is the documented deployment -- and a
- * handful of web APIs are silently absent there while being perfectly present
- * on localhost. `crypto.randomUUID` is one, and its absence once made "choose
- * photos" do nothing at all, with no error anywhere.
+ * These run against a NON-SECURE context on purpose: `crypto.randomUUID` is
+ * absent there, and that absence once made "choose photos" do nothing at all,
+ * with no error anywhere. See helpers.useNonSecureContext.
  */
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    // It lives on Crypto.prototype, not as an own property of `crypto`:
-    // deleting it off `window.crypto` would quietly do nothing.
-    delete (window.Crypto as unknown as { prototype: Record<string, unknown> }).prototype
-      .randomUUID
-  })
+  await useNonSecureContext(page)
 })
-
-async function register(page: import('@playwright/test').Page) {
-  await page.goto('/')
-  await page.getByRole('button', { name: 'Register' }).click()
-  await page.getByPlaceholder('Email').fill(`e2e-${Date.now()}-${Math.random()}@example.com`)
-  await page.getByPlaceholder('Password').fill('correct-horse-battery')
-  await page.getByRole('button', { name: 'Create account' }).click()
-  await expect(page.getByRole('heading', { name: 'Closet' })).toBeVisible()
-}
 
 test('choosing photos from the album opens triage', async ({ page }) => {
   const errors: string[] = []

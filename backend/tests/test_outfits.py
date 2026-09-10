@@ -9,6 +9,7 @@ from PIL import Image
 
 from conftest import make_photo
 from digicloset.imaging.compose import BANDS, CANVAS, fit_into, plan
+from digicloset.imaging.ingest import THUMB_SIZE
 from digicloset.imaging.tryon import (
     DEFAULT_TRYON,
     MissingAnchors,
@@ -16,6 +17,8 @@ from digicloset.imaging.tryon import (
     target_box,
 )
 from digicloset.models import Category
+from digicloset.rendering import render_names
+from digicloset.storage import Storage
 from test_items import upload
 
 ANCHORS = {
@@ -242,3 +245,153 @@ def test_outfit_cannot_reference_another_users_item(auth_client, drain, client):
     client.post("/api/auth/register", json={"email": "y@example.com", "password": "hunter2hunter2"})
     resp = client.post("/api/outfits", json={"name": "Theft", "items": [{"item_id": mine}]})
     assert resp.status_code == 404
+
+
+# --- the saved outfit's picture --------------------------------------------
+
+
+def make_outfit(client, drain, categories=("top", "bottom"), **body) -> dict:
+    items = [{"item_id": ready_item(client, drain, c)} for c in categories]
+    return client.post("/api/outfits", json={"items": items, **body}).json()
+
+
+def render_dir(client, settings, outfit_id):
+    return Storage(settings.data_dir).outfit_dir(client.user_id, outfit_id)
+
+
+def test_saved_outfit_renders_and_is_cached(auth_client, drain, settings):
+    outfit = make_outfit(auth_client, drain)
+
+    resp = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    assert resp.status_code == 200, resp.text
+    assert resp.headers["content-type"] == "image/webp"
+    assert resp.headers["etag"]
+    assert Image.open(io.BytesIO(resp.content)).size == CANVAS
+
+    directory = render_dir(auth_client, settings, outfit["id"])
+    assert sorted(p.name for p in directory.iterdir()) == sorted(
+        render_names(resp.headers["etag"].strip('"')).values()
+    )
+
+    # A second request must serve the file rather than paint it again.
+    before = {p.name: p.stat().st_mtime_ns for p in directory.iterdir()}
+    again = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    assert again.status_code == 200
+    assert {p.name: p.stat().st_mtime_ns for p in directory.iterdir()} == before
+
+
+def test_render_revalidates_to_304(auth_client, drain):
+    outfit = make_outfit(auth_client, drain)
+    etag = auth_client.get(f"/api/outfits/{outfit['id']}/render/thumb").headers["etag"]
+
+    resp = auth_client.get(
+        f"/api/outfits/{outfit['id']}/render/thumb", headers={"If-None-Match": etag}
+    )
+    assert resp.status_code == 304
+    assert not resp.content
+    assert resp.headers["etag"] == etag
+
+
+def test_editing_an_outfit_invalidates_the_render(auth_client, drain, settings):
+    outfit = make_outfit(auth_client, drain)
+    old = auth_client.get(f"/api/outfits/{outfit['id']}/render/full").headers["etag"]
+
+    edited = dict(outfit, items=[dict(outfit["items"][0], scale=1.4)])
+    assert auth_client.put(f"/api/outfits/{outfit['id']}", json=edited).status_code == 200
+
+    resp = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    assert resp.status_code == 200
+    assert resp.headers["etag"] != old
+    # The superseded render is swept, not merely ignored.
+    stale = render_names(old.strip('"'))["full"]
+    assert stale not in {p.name for p in render_dir(auth_client, settings, outfit["id"]).iterdir()}
+
+
+def test_renaming_an_outfit_keeps_the_render(auth_client, drain, settings):
+    """A name is not a render input, so renaming must not cost a repaint."""
+    outfit = make_outfit(auth_client, drain)
+    etag = auth_client.get(f"/api/outfits/{outfit['id']}/render/full").headers["etag"]
+    directory = render_dir(auth_client, settings, outfit["id"])
+    before = {p.name: p.stat().st_mtime_ns for p in directory.iterdir()}
+
+    renamed = dict(outfit, name="Sunday best")
+    assert auth_client.put(f"/api/outfits/{outfit['id']}", json=renamed).status_code == 200
+
+    resp = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    assert resp.headers["etag"] == etag
+    assert {p.name: p.stat().st_mtime_ns for p in directory.iterdir()} == before
+
+
+def test_deleting_an_item_changes_the_render(auth_client, drain):
+    outfit = make_outfit(auth_client, drain)
+    etag = auth_client.get(f"/api/outfits/{outfit['id']}/render/full").headers["etag"]
+
+    auth_client.delete(f"/api/items/{outfit['items'][0]['item_id']}")
+
+    resp = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    assert resp.status_code == 200
+    assert resp.headers["etag"] != etag
+
+
+def test_render_reports_an_item_without_a_cutout(auth_client, drain):
+    outfit = make_outfit(auth_client, drain, categories=("top",))
+    auth_client.app_state.db.execute(
+        "UPDATE items SET cutout_path = NULL WHERE id = ?",
+        (outfit["items"][0]["item_id"],),
+    )
+
+    resp = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    assert resp.status_code == 409
+    assert "cutout" in resp.json()["detail"]
+
+
+def test_render_on_person_requires_anchors(auth_client, drain, settings):
+    person = auth_client.post(
+        "/api/persons", files={"file": ("me.jpg", make_photo(size=(600, 1000)), "image/jpeg")}
+    ).json()
+    outfit = make_outfit(auth_client, drain, categories=("top",), person_photo_id=person["id"])
+
+    unmarked = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    assert unmarked.status_code == 409
+    assert "anchors" in unmarked.json()["detail"]
+
+    auth_client.patch(f"/api/persons/{person['id']}", json={"anchors": ANCHORS})
+    marked = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    assert marked.status_code == 200
+    assert max(Image.open(io.BytesIO(marked.content)).size) == settings.max_image_dim
+
+
+def test_empty_outfit_still_renders(auth_client):
+    outfit = auth_client.post("/api/outfits", json={"items": []}).json()
+    resp = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    assert resp.status_code == 200
+    assert Image.open(io.BytesIO(resp.content)).size == CANVAS
+
+
+def test_thumb_is_bounded(auth_client, drain):
+    outfit = make_outfit(auth_client, drain)
+    resp = auth_client.get(f"/api/outfits/{outfit['id']}/render/thumb")
+    assert resp.status_code == 200
+    assert max(Image.open(io.BytesIO(resp.content)).size) <= THUMB_SIZE
+
+
+def test_unknown_render_variant_is_rejected(auth_client, drain):
+    outfit = make_outfit(auth_client, drain)
+    assert auth_client.get(f"/api/outfits/{outfit['id']}/render/original").status_code == 404
+
+
+def test_deleting_an_outfit_removes_its_cached_render(auth_client, drain, settings):
+    outfit = make_outfit(auth_client, drain)
+    auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
+    directory = render_dir(auth_client, settings, outfit["id"])
+    assert directory.is_dir()
+
+    assert auth_client.delete(f"/api/outfits/{outfit['id']}").status_code == 204
+    assert not directory.exists()
+
+
+def test_render_refuses_another_users_outfit(auth_client, drain, client):
+    outfit = make_outfit(auth_client, drain)
+    auth_client.post("/api/auth/logout")
+    client.post("/api/auth/register", json={"email": "x@example.com", "password": "hunter2hunter2"})
+    assert client.get(f"/api/outfits/{outfit['id']}/render/full").status_code == 404

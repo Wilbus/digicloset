@@ -180,10 +180,15 @@ def verify(db: Database, storage: Storage) -> VerifyReport:
     users = storage.root / USERS_DIR
     if users.is_dir():
         for path in users.rglob("*"):
-            # Cached renders are regenerable, so they are not orphans.
-            if path.is_file() and path.name != "render.png":
-                rel = storage.rel_path(path)
-                if rel not in referenced:
-                    report.orphans.append(rel)
+            if not path.is_file():
+                continue
+            # Nothing in the database references a file under outfits/: those are
+            # cached renders, regenerable from the outfit rows, so an unreferenced
+            # one is expected rather than an orphan.
+            if path.parent.parent.name == "outfits":
+                continue
+            rel = storage.rel_path(path)
+            if rel not in referenced:
+                report.orphans.append(rel)
 
     return report

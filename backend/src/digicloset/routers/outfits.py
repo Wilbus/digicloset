@@ -4,13 +4,27 @@ from __future__ import annotations
 
 import sqlite3
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.responses import FileResponse
 
 from ..auth import User, current_user
+from ..config import Settings
 from ..db import Database, utcnow
-from ..deps import get_db
+from ..deps import get_db, get_settings, get_storage
 from ..models import OutfitIn, OutfitItemIn, OutfitOut
-from ..storage import is_valid_id, new_id
+from ..rendering import (
+    CACHE_CONTROL,
+    RENDER_MEDIA_TYPE,
+    VARIANTS,
+    cached_render,
+    etag_matches,
+    outfit_item_ids,
+    outfit_overrides,
+    render_outfit,
+    render_signature,
+    write_renders,
+)
+from ..storage import Storage, is_valid_id, new_id
 
 router = APIRouter(prefix="/api/outfits", tags=["outfits"])
 
@@ -102,17 +116,72 @@ def replace_outfit(
     db: Database = Depends(get_db),
 ) -> OutfitOut:
     _load(db, user, outfit_id)
-    db.execute(
-        "UPDATE outfits SET name=?, person_photo_id=?, updated_at=? WHERE id=?",
-        (body.name, body.person_photo_id, utcnow(), outfit_id),
-    )
-    _replace_items(db, user, outfit_id, body.items)
+    # One transaction: _replace_items deletes before it re-inserts, so an
+    # unknown item id halfway through would otherwise leave the outfit gutted.
+    with db.transaction():
+        db.execute(
+            "UPDATE outfits SET name=?, person_photo_id=?, updated_at=? WHERE id=?",
+            (body.name, body.person_photo_id, utcnow(), outfit_id),
+        )
+        _replace_items(db, user, outfit_id, body.items)
     return _load(db, user, outfit_id)
 
 
 @router.delete("/{outfit_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_outfit(
-    outfit_id: str, user: User = Depends(current_user), db: Database = Depends(get_db)
+    outfit_id: str,
+    user: User = Depends(current_user),
+    db: Database = Depends(get_db),
+    storage: Storage = Depends(get_storage),
 ) -> None:
     _load(db, user, outfit_id)
+    # Files then rows, as in delete_item/delete_person: nothing else ever sweeps
+    # an outfit directory, so a row deleted first would strand its renders.
+    storage.remove_tree(storage.outfit_dir(user.id, outfit_id))
     db.execute("DELETE FROM outfits WHERE id = ?", (outfit_id,))
+
+
+@router.get("/{outfit_id}/render/{variant}")
+def render_saved_outfit(
+    outfit_id: str,
+    variant: str,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Database = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    """The saved outfit's picture, cached under a content-addressed name.
+
+    Served with an ETag and no-cache rather than a max-age: the signature is a
+    query and a hash, so revalidating every card on every load is cheap, and it
+    is the only way the grid can never show the picture of an outfit as it was
+    before the edit you just made.
+    """
+    if variant not in VARIANTS:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such render variant")
+
+    # Before anything touches outfit_dir(): _load validates the id, and
+    # storage.require_id raises ValueError (a 500) rather than a 404.
+    outfit = _load(db, user, outfit_id)
+    sig = render_signature(db, outfit)
+    etag = f'"{sig}"'
+    headers = {"ETag": etag, "Cache-Control": CACHE_CONTROL}
+
+    if etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+
+    path = cached_render(storage, user.id, outfit_id, sig, variant)
+    if not path.is_file():
+        image = render_outfit(
+            db,
+            storage,
+            settings,
+            user,
+            item_ids=outfit_item_ids(outfit),
+            overrides=outfit_overrides(outfit),
+            person_id=outfit.person_photo_id,
+        )
+        write_renders(storage, user.id, outfit_id, sig, image)
+
+    return FileResponse(path, media_type=RENDER_MEDIA_TYPE, headers=headers)

@@ -12,6 +12,10 @@ export default function BottomNav() {
         <Icon path="M4 7h16M4 12h16M4 17h10" />
         Build
       </NavLink>
+      <NavLink to="/outfits">
+        <Icon path="M12 5.5a1.8 1.8 0 1 1 1.8 1.8c-1 0-1.8.8-1.8 1.8M12 9.1 4.2 15c-.9.7-.4 2.1.7 2.1h14.2c1.1 0 1.6-1.4.7-2.1L12 9.1Z" />
+        Outfits
+      </NavLink>
       <NavLink to="/me">
         <Icon path="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8ZM4 21a8 8 0 0 1 16 0" />
         Me
