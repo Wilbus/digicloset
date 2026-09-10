@@ -1,0 +1,28 @@
+services:
+  app:
+    build: .
+    image: digicloset:latest
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8000}:8000"
+    # Run as the invoking host user: ./data is a plain bind mount, and files
+    # written into it should belong to whoever backs the directory up. Override
+    # via DC_UID/DC_GID in .env if your host user is not 1000.
+    user: "${DC_UID:-1000}:${DC_GID:-1000}"
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /data
+    volumes:
+      # The entire application state. Copy this directory to migrate hosts.
+      - ./data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health',timeout=4).status==200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

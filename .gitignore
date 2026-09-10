@@ -1,0 +1,44 @@
+# ---------------------------------------------------------------------------
+# Application data — user photographs, the SQLite database, backup archives.
+# Never commit. Closets move between hosts via `digicloset backup` or by
+# copying data/ directly, never through git.
+# ---------------------------------------------------------------------------
+data/
+*.db
+*.db-wal
+*.db-shm
+*.tar.gz
+
+# Secrets — .env.example IS committed, .env is not
+.env
+.env.local
+!.env.example
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Node / frontend build
+node_modules/
+frontend/dist/
+frontend/.vite/
+
+# ML models — baked into the image at build time, not vendored
+models/
+*.onnx
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~

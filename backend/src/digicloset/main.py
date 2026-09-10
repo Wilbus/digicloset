@@ -1,0 +1,138 @@
+"""FastAPI application factory.
+
+Serves the API under /api and the built SPA from the same origin, so the session
+cookie needs no CORS handling and dev and production share one origin model.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import __version__
+from .config import Settings, get_settings
+from .db import Database
+from .imaging.bg_removal import build_chain
+from .imaging.ingest import register_heif
+from .maintenance import run_housekeeping
+from .storage import Storage
+from .worker import Worker
+
+log = logging.getLogger(__name__)
+
+# Where the Docker image drops the built SPA.
+FRONTEND_DIST = Path(__file__).parent / "static"
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or get_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        settings.check_production_ready()
+
+        # Teach Pillow about HEIC before anything decodes an image: iPhones
+        # shoot it by default and it is the single most common upload format.
+        if not register_heif():
+            log.warning("pillow-heif unavailable: HEIC uploads will be rejected")
+
+        app.state.storage = Storage(settings.data_dir)
+        app.state.storage.ensure(settings.data_dir)
+        _require_writable(settings.data_dir)
+        app.state.db = Database(settings.db_path)
+        app.state.chain = build_chain(settings)
+        app.state.worker = Worker(settings.worker_threads)
+
+        log.info(
+            "digicloset %s ready; data=%s providers=%s",
+            __version__,
+            settings.data_dir,
+            app.state.chain.names() or "NONE",
+        )
+        run_housekeeping(app.state.db, app.state.storage, settings.draft_ttl_hours)
+
+        try:
+            yield
+        finally:
+            app.state.worker.shutdown()
+            app.state.db.close()
+
+    app = FastAPI(
+        title="DigiCloset",
+        version=__version__,
+        lifespan=lifespan,
+        # The SPA owns /docs-free routing; keep the API surface documented anyway.
+        docs_url="/api/docs",
+        openapi_url="/api/openapi.json",
+    )
+
+    app.state.settings = settings
+
+    from .routers import auth, items
+
+    app.include_router(auth.router)
+    app.include_router(items.router)
+
+    @app.get("/api/health")
+    def health() -> JSONResponse:
+        return JSONResponse(
+            {
+                "status": "ok",
+                "version": __version__,
+                "providers": app.state.chain.names(),
+                "schema_version": app.state.db.schema_version,
+            }
+        )
+
+    _mount_spa(app)
+    return app
+
+
+def _require_writable(data_dir: Path) -> None:
+    """Fail fast with an actionable message.
+
+    A bind-mounted data directory owned by the wrong uid is the single most
+    likely first-run problem, and the raw sqlite error ("unable to open
+    database file") says nothing useful about the cause.
+    """
+    probe = data_dir / ".write-test"
+    try:
+        probe.touch()
+        probe.unlink()
+    except OSError as exc:
+        raise RuntimeError(
+            f"DATA_DIR {data_dir} is not writable by uid {os.getuid()}: {exc}. "
+            "If running under docker compose, set DC_UID/DC_GID in .env to your "
+            "host user (id -u / id -g), or chown the ./data directory to match."
+        ) from exc
+
+
+def _mount_spa(app: FastAPI) -> None:
+    """Serve the built SPA, falling back to index.html for client-side routes."""
+    if not FRONTEND_DIST.is_dir():
+        log.warning("no built frontend at %s (API-only mode)", FRONTEND_DIST)
+        return
+
+    assets = FRONTEND_DIST / "assets"
+    if assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=assets), name="assets")
+
+    index = FRONTEND_DIST / "index.html"
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa(full_path: str) -> FileResponse:
+        # A real file (favicon, manifest, icons) wins; everything else is a
+        # client-side route and gets the shell.
+        candidate = FRONTEND_DIST / full_path
+        if full_path and candidate.is_file() and candidate.resolve().is_relative_to(FRONTEND_DIST):
+            return FileResponse(candidate)
+        return FileResponse(index)
+
+
+app = create_app()

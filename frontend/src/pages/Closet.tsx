@@ -1,0 +1,89 @@
+import { useCallback, useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { api } from '../api/client'
+import { CATEGORY_LABELS, CATEGORY_ORDER, type Category, type Item } from '../api/types'
+import { uploadQueue } from '../api/uploadQueue'
+import AddPhotosButton from '../components/AddPhotosButton'
+import ItemCard from '../components/ItemCard'
+import { useSession } from '../session'
+
+export default function Closet() {
+  const navigate = useNavigate()
+  const { user, signOut } = useSession()
+  const [items, setItems] = useState<Item[]>([])
+  const [drafts, setDrafts] = useState(0)
+  const [tab, setTab] = useState<Category | 'all'>('all')
+  const [loading, setLoading] = useState(true)
+
+  const refresh = useCallback(async () => {
+    const [filed, all] = await Promise.all([
+      api.listItems(tab === 'all' ? {} : { category: tab }),
+      api.listItems({ includeDrafts: true }),
+    ])
+    setItems(filed)
+    setDrafts(all.filter((i) => i.status === 'draft').length)
+    setLoading(false)
+    return filed
+  }, [tab])
+
+  useEffect(() => { void refresh() }, [refresh])
+
+  // Cutouts finish asynchronously; poll only while something is actually
+  // in flight, then stop.
+  useEffect(() => {
+    if (!items.some((i) => i.status === 'processing')) return
+    const t = setInterval(() => void refresh(), 2000)
+    return () => clearInterval(t)
+  }, [items, refresh])
+
+  function addFiles(files: File[]) {
+    uploadQueue.add(files)
+    navigate('/triage')
+  }
+
+  return (
+    <div className="stack">
+      <div className="row" style={{ justifyContent: 'space-between' }}>
+        <h1 style={{ margin: 0, fontSize: 22 }}>Closet</h1>
+        <button className="chip" onClick={signOut} title={user?.email}>Sign out</button>
+      </div>
+
+      <AddPhotosButton onFiles={addFiles} />
+
+      {drafts > 0 && (
+        <div className="banner">
+          <span>{drafts} photo{drafts === 1 ? '' : 's'} still to sort</span>
+          <button className="btn btn-primary" onClick={() => navigate('/triage')}>
+            Finish sorting
+          </button>
+        </div>
+      )}
+
+      <div className="tabs">
+        <button className={`tab ${tab === 'all' ? 'active' : ''}`} onClick={() => setTab('all')}>
+          All
+        </button>
+        {CATEGORY_ORDER.map((c) => (
+          <button key={c} className={`tab ${tab === c ? 'active' : ''}`} onClick={() => setTab(c)}>
+            {CATEGORY_LABELS[c]}
+          </button>
+        ))}
+      </div>
+
+      {loading ? (
+        <div className="empty"><span className="spinner" style={{ margin: '0 auto' }} /></div>
+      ) : items.length === 0 ? (
+        <div className="empty">
+          <p>Nothing here yet.</p>
+          <p className="muted">Photograph a garment and it will appear cut out on white.</p>
+        </div>
+      ) : (
+        <div className="grid">
+          {items.map((item) => (
+            <ItemCard key={item.id} item={item} onChanged={refresh} />
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
