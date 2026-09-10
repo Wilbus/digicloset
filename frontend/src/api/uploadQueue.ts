@@ -22,7 +22,7 @@ const MAX_ATTEMPTS = 3
  * where it is `undefined` and throws. `crypto.getRandomValues()` has no such
  * restriction, so it does the work whenever it exists.
  */
-function uuid4(): string {
+export function uuid4(): string {
   const bytes = new Uint8Array(16)
   if (globalThis.crypto?.getRandomValues) {
     globalThis.crypto.getRandomValues(bytes)

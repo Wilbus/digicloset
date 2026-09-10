@@ -1,5 +1,10 @@
 import { expect, type Page } from '@playwright/test'
 
+/** Ceiling for any wait that depends on a cutout finishing. See the note in seedCloset. */
+export const CUTOUT_TIMEOUT_MS = Number(
+  process.env.E2E_CUTOUT_TIMEOUT_MS ?? process.env.E2E_TIMEOUT_MS ?? 300_000,
+)
+
 /**
  * Reproduce the deployed context before anything loads.
  *
@@ -40,12 +45,15 @@ export async function seedCloset(page: Page) {
   await expect(page.getByText('All sorted')).toBeVisible()
   await page.getByRole('button', { name: 'Go to closet' }).click()
   // Background removal has to finish before a garment can be put on, and the
-  // budget has to cover the whole suite's queue, not just this seed:
-  //   bria ~10s/photo, WORKER_THREADS=1 (it needs ~9GB per concurrent job), and
-  //   every spec's uploads share that one worker -- plus a ~10s one-off ONNX
-  //   session load on the first cutout after a container restart.
-  // Three specs x 2 photos + a cold start is ~70s, which is why 60s flaked.
-  const CUTOUT_TIMEOUT = 150_000
+  // wait has to cover the whole suite's queue, not just this seed: every spec's
+  // uploads share one server worker (WORKER_THREADS=1, because bria needs ~9GB
+  // per concurrent job), plus a one-off ONNX session load on the first cutout
+  // after a container restart.
+  //
+  // Deliberately a generous ceiling read from the environment rather than a
+  // total computed from the current number of specs -- that arithmetic goes
+  // stale the moment a spec is added, and it is what made 60s flake here.
+  const CUTOUT_TIMEOUT = CUTOUT_TIMEOUT_MS
   await expect(page.getByText('Navy Top')).toBeVisible({ timeout: CUTOUT_TIMEOUT })
   await expect(page.getByText('Navy Bottom')).toBeVisible({ timeout: CUTOUT_TIMEOUT })
 

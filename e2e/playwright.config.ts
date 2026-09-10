@@ -1,8 +1,14 @@
 import { defineConfig, devices } from '@playwright/test'
 
+// A ceiling, not an estimate. Cutouts dominate every spec's runtime and their
+// cost depends on which background-removal model the server was started with
+// (~0.2s under u2net, ~10s under bria), so the budget is set per run by
+// `make e2e` rather than baked in here.
+export const TIMEOUT_MS = Number(process.env.E2E_TIMEOUT_MS ?? 300_000)
+
 export default defineConfig({
   testDir: './tests',
-  timeout: 90_000,
+  timeout: TIMEOUT_MS,
   // One at a time, deliberately.
   //
   // The server runs exactly ONE background image worker (WORKER_THREADS=1,

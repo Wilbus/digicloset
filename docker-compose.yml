@@ -17,6 +17,11 @@ services:
       - .env
     environment:
       DATA_DIR: /data
+      # Declared here, not left to env_file, so a run can override it: a shell
+      # variable cannot override an env_file value, but it does win the
+      # interpolation below (shell, then .env, then this default). `make e2e`
+      # uses that to run the browser suite against the cheap fast model.
+      BG_PROVIDER_PRIORITY: ${BG_PROVIDER_PRIORITY:-bria,u2net,opencv}
     volumes:
       # The entire application state. Copy this directory to migrate hosts.
       - ./data:/data

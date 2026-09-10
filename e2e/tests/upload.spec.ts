@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { register, useNonSecureContext } from './helpers'
+import { CUTOUT_TIMEOUT_MS, register, useNonSecureContext } from './helpers'
 
 /**
  * Browser tests for the phone upload path.
@@ -49,9 +49,11 @@ test('one tap per photo files the whole batch into the closet', async ({ page })
   await expect(page.getByText('All sorted')).toBeVisible()
   await page.getByRole('button', { name: 'Go to closet' }).click()
 
-  // Both land in the closet, named from their own colour once cut out.
-  await expect(page.getByText('Navy Top')).toBeVisible({ timeout: 60_000 })
-  await expect(page.getByText('Navy Bottom')).toBeVisible({ timeout: 60_000 })
+  // Both land in the closet, named from their own colour once cut out. Same
+  // budget as seedCloset: this waits on the same shared cutout queue, and 60s
+  // was low enough to flake.
+  await expect(page.getByText('Navy Top')).toBeVisible({ timeout: CUTOUT_TIMEOUT_MS })
+  await expect(page.getByText('Navy Bottom')).toBeVisible({ timeout: CUTOUT_TIMEOUT_MS })
 
   // And they are filed in the right slots.
   await page.getByRole('button', { name: 'Bottom', exact: true }).click()

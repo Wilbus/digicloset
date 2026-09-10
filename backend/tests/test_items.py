@@ -10,13 +10,7 @@ from PIL import Image
 from conftest import make_photo
 from digicloset.imaging.bg_removal import ProviderChain
 from digicloset.storage import Storage
-
-
-def upload(client, data=None, filename="IMG_4821.jpg", key=None):
-    files = {"file": (filename, make_photo() if data is None else data, "image/jpeg")}
-    payload = {"upload_key": key} if key else None
-    return client.post("/api/items", files=files, data=payload)
-
+from helpers import upload
 
 # --- phase 1 ---------------------------------------------------------------
 
@@ -273,3 +267,185 @@ def test_image_variants_declare_their_real_content_type(auth_client, drain, vari
     drain()
     resp = auth_client.get(f"/api/items/{item_id}/image/{variant}")
     assert resp.headers["content-type"] == content_type
+
+
+# --- editing from the closet -----------------------------------------------
+
+
+def test_the_descriptive_fields_round_trip(auth_client, drain):
+    """brand/colour/notes are pure metadata -- nothing derives from them."""
+    item_id = upload(auth_client).json()["id"]
+    drain()
+
+    resp = auth_client.patch(
+        f"/api/items/{item_id}",
+        json={"category": "top", "brand": "Uniqlo", "color": "navy", "notes": "gift from B"},
+    )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert (body["brand"], body["color"], body["notes"]) == ("Uniqlo", "navy", "gift from B")
+
+
+def test_names_brands_and_colours_are_tidied_but_notes_are_left_alone(auth_client, drain):
+    # Notes are prose: collapsing their whitespace would mangle them.
+    item_id = upload(auth_client).json()["id"]
+    drain()
+
+    body = auth_client.patch(
+        f"/api/items/{item_id}",
+        json={
+            "category": "top",
+            "name": "  Linen   Shirt  ",
+            "brand": "  Uni  qlo ",
+            "notes": "line one\n\nline two",
+        },
+    ).json()
+
+    assert body["name"] == "Linen Shirt"
+    assert body["brand"] == "Uni qlo"
+    assert body["notes"] == "line one\n\nline two"
+
+
+def test_recategorising_does_not_disturb_a_user_chosen_name(auth_client, drain):
+    """A name the user typed survives every later edit -- that is the point of it."""
+    item_id = upload(auth_client).json()["id"]
+    drain()
+    auth_client.patch(f"/api/items/{item_id}", json={"category": "top", "name": "Linen Shirt"})
+
+    body = auth_client.patch(f"/api/items/{item_id}", json={"category": "shoes"}).json()
+
+    assert body["name"] == "Linen Shirt"
+    assert body["name_source"] == "user"
+    assert body["category"] == "shoes"
+
+
+def test_an_auto_name_is_generated_once_and_then_left_alone(auth_client, drain):
+    """Naming happens when a slot is first attached, and is not revised after.
+
+    So an auto-named garment moved to another slot keeps the old wording -- a
+    "Navy Top" filed under shoes stays "Navy Top". Pinned because it is the
+    behaviour the closet's edit form has to work with: it must not send an
+    untouched auto name back, which would flip name_source to 'user' and make
+    the stale wording permanent.
+    """
+    item_id = upload(auth_client).json()["id"]
+    drain()
+    filed = auth_client.patch(f"/api/items/{item_id}", json={"category": "top"}).json()
+    assert filed["name_source"] == "auto"
+    assert filed["name"].endswith("Top")
+
+    body = auth_client.patch(f"/api/items/{item_id}", json={"category": "shoes"}).json()
+
+    assert body["name"] == filed["name"]
+    assert body["name_source"] == "auto"
+
+
+def test_sending_a_name_back_makes_it_permanent(auth_client, drain):
+    # The trap the closet's edit form avoids: echoing the current auto name
+    # alongside another field silently promotes it to a user choice.
+    item_id = upload(auth_client).json()["id"]
+    drain()
+    filed = auth_client.patch(f"/api/items/{item_id}", json={"category": "top"}).json()
+
+    body = auth_client.patch(
+        f"/api/items/{item_id}", json={"category": "shoes", "name": filed["name"]}
+    ).json()
+
+    assert body["name_source"] == "user"
+
+
+def test_renaming_does_not_disturb_the_category(auth_client, drain):
+    item_id = upload(auth_client).json()["id"]
+    drain()
+    auth_client.patch(f"/api/items/{item_id}", json={"category": "bottom"})
+
+    body = auth_client.patch(f"/api/items/{item_id}", json={"name": "Jeans"}).json()
+
+    assert body["category"] == "bottom"
+
+
+def test_editing_someone_elses_item_is_a_404(auth_client, drain):
+    item_id = upload(auth_client).json()["id"]
+    drain()
+    auth_client.post("/api/auth/logout")
+    auth_client.post(
+        "/api/auth/register",
+        json={"email": "thief@example.com", "password": "correct-horse-battery"},
+    )
+
+    assert auth_client.patch(f"/api/items/{item_id}", json={"name": "mine now"}).status_code == 404
+    assert auth_client.delete(f"/api/items/{item_id}").status_code == 404
+
+
+# --- listing ---------------------------------------------------------------
+
+
+def test_the_status_filter_selects_across_the_draft_boundary(auth_client, drain):
+    """`?status=` overrides the usual hiding of drafts, rather than adding to it."""
+    filed = upload(auth_client).json()["id"]
+    drain()
+    auth_client.patch(f"/api/items/{filed}", json={"category": "top"})
+    draft = upload(auth_client).json()["id"]
+    drain()
+
+    drafts = auth_client.get("/api/items?status=draft").json()
+    ready = auth_client.get("/api/items?status=ready").json()
+
+    assert [i["id"] for i in drafts] == [draft]
+    assert [i["id"] for i in ready] == [filed]
+
+
+def test_the_status_filter_combines_with_a_category(auth_client, drain):
+    top = upload(auth_client).json()["id"]
+    bottom = upload(auth_client).json()["id"]
+    drain()
+    auth_client.patch(f"/api/items/{top}", json={"category": "top"})
+    auth_client.patch(f"/api/items/{bottom}", json={"category": "bottom"})
+
+    found = auth_client.get("/api/items?status=ready&category=top").json()
+
+    assert [i["id"] for i in found] == [top]
+
+
+# --- bulk ------------------------------------------------------------------
+
+
+def test_bulk_can_set_a_brand_across_a_selection(auth_client, drain):
+    ids = [upload(auth_client).json()["id"] for _ in range(2)]
+    drain()
+
+    resp = auth_client.post(
+        "/api/items/bulk", json={"item_ids": ids, "category": "top", "brand": "Uniqlo"}
+    )
+
+    assert resp.status_code == 200
+    assert {i["brand"] for i in resp.json()} == {"Uniqlo"}
+
+
+def test_bulk_rejects_an_empty_selection(auth_client):
+    resp = auth_client.post("/api/items/bulk", json={"item_ids": [], "category": "top"})
+
+    assert resp.status_code == 422
+
+
+def test_bulk_rejects_an_absurd_selection(auth_client):
+    # A cap, not a page size: the closet is one person's wardrobe.
+    resp = auth_client.post(
+        "/api/items/bulk", json={"item_ids": [f"id-{n}" for n in range(501)], "category": "top"}
+    )
+
+    assert resp.status_code == 422
+
+
+def test_recut_reports_when_no_provider_is_available(auth_client, drain):
+    """Every provider gone is a server problem, not a bad request."""
+    ready_id = upload(auth_client).json()["id"]
+    drain()
+    auth_client.patch(f"/api/items/{ready_id}", json={"category": "top"})
+    auth_client.app_state.chain = ProviderChain({}, [])
+
+    resp = auth_client.post("/api/items/recut")
+
+    assert resp.status_code == 503
+    assert "no background-removal provider" in resp.json()["detail"]

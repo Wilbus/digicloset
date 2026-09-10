@@ -7,7 +7,7 @@ import pytest
 from digicloset.config import Settings
 from digicloset.imaging.bg_removal import ProviderChain, build_chain, warn_about_memory
 from digicloset.imaging.providers.rembg_provider import RembgProvider
-from test_items import upload
+from helpers import ready_item, upload
 
 # --- registry --------------------------------------------------------------
 
@@ -58,13 +58,6 @@ def test_memory_warning_fires_only_for_heavy_models_with_concurrency():
 
 
 # --- bulk re-cut -----------------------------------------------------------
-
-
-def ready_item(client, drain, category="top"):
-    item_id = upload(client).json()["id"]
-    drain()
-    client.patch(f"/api/items/{item_id}", json={"category": category})
-    return item_id
 
 
 def test_recut_requeues_the_whole_closet(auth_client, drain, fake_provider):

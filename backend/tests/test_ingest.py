@@ -14,7 +14,7 @@ from PIL import Image
 from conftest import make_photo
 from digicloset.imaging.ingest import register_heif, sniff
 from digicloset.storage import Storage
-from test_items import upload
+from helpers import upload
 
 heic_available = pytest.mark.skipif(not register_heif(), reason="pillow-heif not installed")
 

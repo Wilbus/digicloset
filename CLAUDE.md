@@ -5,10 +5,11 @@ Guidance for working in this repository.
 ## Commands
 
 ```bash
-make install     # create ./.venv at the REPO ROOT (not backend/) and sync deps
-make test        # pytest against that venv; uses a fake bg provider, no model needed
-make lint / fmt  # ruff
-make up / down   # docker compose (creates ./data as the host user first)
+make install       # create ./.venv at the REPO ROOT (not backend/) and sync deps
+make test          # pytest against that venv; uses a fake bg provider, no model needed
+make test-frontend # vitest, in the node:20 image (see below)
+make lint / fmt    # ruff
+make up / down     # docker compose (creates ./data as the host user first)
 ```
 
 The virtualenv lives at `./.venv`, one level above the Python project in
@@ -21,7 +22,26 @@ Frontend typecheck (local node is too old, so use the build image):
 docker run --rm -v "$(pwd)/frontend:/app" -w /app node:20-alpine npx tsc -b
 ```
 
-`make e2e` runs Playwright against a running container (`make up` first).
+`make test-frontend` runs vitest the same containerised way -- the local node
+cannot run it either. Those tests are where the client logic is pinned: the
+upload queue's retry/idempotency, the triage decision path, and the closet and
+outfit edit forms. They need no server and finish in about two seconds.
+
+`make e2e` runs Playwright against a running container (`make up` first). It
+recreates the container with `BG_PROVIDER_PRIORITY=$(E2E_BG_PROVIDER)` first,
+defaulting to **u2net** -- browser specs assert flow, not cutout quality, and
+u2net's ~0.2s against bria's ~10s is the difference between a suite that can
+grow and one that cannot. `make e2e E2E_BG_PROVIDER=bria` exercises the
+production path. Waits that depend on a cutout read `E2E_TIMEOUT_MS` (default
+300000) rather than a figure computed from the current number of specs -- that
+arithmetic goes stale as soon as a spec is added.
+
+Two consequences of that recreate. The container is left running whichever
+provider the last `make e2e` chose, so `docker compose up -d` (or `make up`)
+afterwards to put the `.env` one back. And the target waits on `/api/health`
+before starting Playwright -- without that the first spec navigates into a
+container that has not finished booting and fails with "Connection reset by
+peer", which looks like a product bug and is not one.
 
 ## The browser runs in a NON-SECURE context
 

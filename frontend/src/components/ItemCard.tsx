@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { api } from '../api/client'
+import { ApiError, api } from '../api/client'
 import { CATEGORY_LABELS, CATEGORY_ORDER, type Category, type Item } from '../api/types'
 
 /**
@@ -10,23 +10,36 @@ export default function ItemCard({ item, onChanged }: { item: Item; onChanged: (
   const [editing, setEditing] = useState(false)
   const [name, setName] = useState(item.name ?? '')
   const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
 
   async function save(patch: Parameters<typeof api.updateItem>[1]) {
     setBusy(true)
+    setError(null)
     try {
       await api.updateItem(item.id, patch)
+      // Closed only once the write actually landed: closing regardless would
+      // make a failed edit look exactly like a successful one, with the old
+      // value still on screen and nothing to suggest otherwise.
+      setEditing(false)
       onChanged()
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not save this change')
     } finally {
       setBusy(false)
-      setEditing(false)
     }
   }
 
   async function remove() {
     if (!confirm(`Delete "${item.name ?? 'this item'}"? This cannot be undone.`)) return
     setBusy(true)
-    await api.deleteItem(item.id)
-    onChanged()
+    setError(null)
+    try {
+      await api.deleteItem(item.id)
+      onChanged()
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not delete this item')
+      setBusy(false)
+    }
   }
 
   if (editing) {
@@ -43,7 +56,16 @@ export default function ItemCard({ item, onChanged }: { item: Item; onChanged: (
           />
           <select
             value={item.category ?? ''}
-            onChange={(e) => void save({ category: e.target.value as Category })}
+            onChange={(e) =>
+              void save({
+                category: e.target.value as Category,
+                // Carry the name only when it was actually edited. Echoing an
+                // untouched auto name back would promote it to a user choice,
+                // and that is permanent -- freezing wording the server picked
+                // for the slot the garment is being moved out of.
+                ...(name !== (item.name ?? '') ? { name } : {}),
+              })
+            }
             aria-label="Category"
           >
             {CATEGORY_ORDER.map((c) => (
@@ -54,8 +76,11 @@ export default function ItemCard({ item, onChanged }: { item: Item; onChanged: (
             <button className="btn btn-primary" disabled={busy} onClick={() => void save({ name })}>
               Save
             </button>
-            <button className="btn" onClick={() => setEditing(false)}>Cancel</button>
+            <button className="btn" onClick={() => { setEditing(false); setError(null) }}>
+              Cancel
+            </button>
           </div>
+          {error && <p className="error">{error}</p>}
           <button className="btn btn-danger" onClick={remove}>Delete</button>
         </div>
       </div>

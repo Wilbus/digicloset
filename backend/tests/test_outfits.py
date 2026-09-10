@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from PIL import Image
@@ -19,7 +20,7 @@ from digicloset.imaging.tryon import (
 from digicloset.models import Category
 from digicloset.rendering import render_names
 from digicloset.storage import Storage
-from test_items import upload
+from helpers import ready_item
 
 ANCHORS = {
     "head_top": {"x": 0.50, "y": 0.05},
@@ -117,13 +118,6 @@ def test_tryon_render_returns_a_photo_sized_image():
 
 
 # --- API -------------------------------------------------------------------
-
-
-def ready_item(client, drain, category: str, fg=(40, 90, 180)) -> str:
-    item_id = upload(client, data=make_photo(fg=fg)).json()["id"]
-    drain()
-    client.patch(f"/api/items/{item_id}", json={"category": category})
-    return item_id
 
 
 def test_layout_rules_expose_the_category_list(auth_client):
@@ -395,3 +389,112 @@ def test_render_refuses_another_users_outfit(auth_client, drain, client):
     auth_client.post("/api/auth/logout")
     client.post("/api/auth/register", json={"email": "x@example.com", "password": "hunter2hunter2"})
     assert client.get(f"/api/outfits/{outfit['id']}/render/full").status_code == 404
+
+
+# --- the saved list --------------------------------------------------------
+
+
+def _age_outfit(db, outfit_id: str, hours: int) -> None:
+    old = (datetime.now(UTC) - timedelta(hours=hours)).isoformat(timespec="seconds")
+    db.execute("UPDATE outfits SET updated_at=? WHERE id=?", (old, outfit_id))
+
+
+def test_the_list_is_newest_edit_first(auth_client, drain):
+    """The grid renders this order directly, so it is the server's to get right.
+
+    Timestamps are second-granular, so the ages here are set explicitly rather
+    than relying on two calls landing in different seconds -- which they do not.
+    """
+    old = make_outfit(auth_client, drain, ["top"], name="Monday")
+    recent = make_outfit(auth_client, drain, ["bottom"], name="Tuesday")
+    _age_outfit(auth_client.app_state.db, old["id"], hours=48)
+    _age_outfit(auth_client.app_state.db, recent["id"], hours=1)
+
+    listed = auth_client.get("/api/outfits").json()
+    assert [o["name"] for o in listed] == ["Tuesday", "Monday"]
+
+    # Editing the older one moves it to the front, because a replace touches
+    # updated_at.
+    auth_client.put(
+        f"/api/outfits/{old['id']}",
+        json={"name": "Monday", "items": [{"item_id": old["items"][0]["item_id"]}]},
+    )
+
+    assert [o["name"] for o in auth_client.get("/api/outfits").json()] == ["Monday", "Tuesday"]
+
+
+def test_the_list_holds_only_your_own_outfits(auth_client, drain):
+    make_outfit(auth_client, drain, ["top"], name="Mine")
+    auth_client.post("/api/auth/logout")
+    auth_client.post(
+        "/api/auth/register",
+        json={"email": "other@example.com", "password": "correct-horse-battery"},
+    )
+
+    assert auth_client.get("/api/outfits").json() == []
+
+
+# --- replace semantics -----------------------------------------------------
+
+
+def test_a_put_without_items_empties_the_outfit(auth_client, drain):
+    """PUT replaces; it does not merge.
+
+    Worth pinning because it is a live trap for callers: the obvious
+    "rename" request is a name-only body, and that would silently throw the
+    garments away. The client resends the whole outfit for exactly this reason.
+    """
+    outfit = make_outfit(auth_client, drain, ["top", "bottom"])
+    assert len(outfit["items"]) == 2
+
+    body = auth_client.put(f"/api/outfits/{outfit['id']}", json={"name": "Renamed"}).json()
+
+    assert body["name"] == "Renamed"
+    assert body["items"] == []
+
+
+def test_a_put_that_resends_everything_only_changes_the_name(auth_client, drain):
+    outfit = make_outfit(auth_client, drain, ["top", "bottom"])
+
+    body = auth_client.put(
+        f"/api/outfits/{outfit['id']}",
+        json={
+            "name": "Renamed",
+            "person_photo_id": outfit["person_photo_id"],
+            "items": [{"item_id": i["item_id"]} for i in outfit["items"]],
+        },
+    ).json()
+
+    assert body["name"] == "Renamed"
+    assert [i["item_id"] for i in body["items"]] == [i["item_id"] for i in outfit["items"]]
+
+
+def test_an_unknown_item_leaves_the_outfit_untouched(auth_client, drain):
+    """The replace is one transaction: a bad id must not gut what was there."""
+    outfit = make_outfit(auth_client, drain, ["top", "bottom"])
+    keep = [{"item_id": i["item_id"]} for i in outfit["items"]]
+
+    resp = auth_client.put(
+        f"/api/outfits/{outfit['id']}",
+        json={
+            "name": "Broken",
+            "items": [*keep, {"item_id": "00000000-0000-4000-8000-000000000000"}],
+        },
+    )
+
+    assert resp.status_code == 404
+    after = auth_client.get(f"/api/outfits/{outfit['id']}").json()
+    assert [i["item_id"] for i in after["items"]] == [i["item_id"] for i in outfit["items"]]
+    assert after["name"] != "Broken"
+
+
+def test_deleting_a_garment_removes_it_from_the_outfits_using_it(auth_client, drain):
+    # ON DELETE CASCADE on outfit_items: the outfit survives, one piece lighter.
+    outfit = make_outfit(auth_client, drain, ["top", "bottom"])
+    doomed = outfit["items"][0]["item_id"]
+
+    auth_client.delete(f"/api/items/{doomed}")
+
+    after = auth_client.get(f"/api/outfits/{outfit['id']}").json()
+    assert doomed not in [i["item_id"] for i in after["items"]]
+    assert len(after["items"]) == 1

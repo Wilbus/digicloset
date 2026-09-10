@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 from digicloset.maintenance import run_housekeeping, sweep_drafts
 from digicloset.storage import Storage
-from test_items import upload
+from helpers import upload
 
 
 def _age(db, item_id: str, hours: int) -> None:

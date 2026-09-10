@@ -6,7 +6,7 @@ import pytest
 
 from conftest import make_photo
 from digicloset.imaging.ingest import color_name
-from test_items import upload
+from helpers import upload
 
 
 def test_auto_name_comes_from_colour_and_slot(auth_client, drain):

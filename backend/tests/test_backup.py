@@ -16,7 +16,7 @@ from conftest import make_photo
 from digicloset import backup as backup_mod
 from digicloset.db import Database
 from digicloset.storage import Storage
-from test_items import upload
+from helpers import upload
 
 
 def seed(client, drain, count: int = 3) -> list[str]:
