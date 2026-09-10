@@ -9,7 +9,7 @@ export UV_PROJECT_ENVIRONMENT = ../.venv
 DIGICLOSET_PORT ?= $(shell sed -n 's/^DIGICLOSET_PORT=//p' .env 2>/dev/null | tail -1)
 DIGICLOSET_PORT := $(if $(DIGICLOSET_PORT),$(DIGICLOSET_PORT),8000)
 
-.PHONY: install test test-watch test-frontend e2e lint fmt run build up down clean
+.PHONY: install test test-watch test-frontend e2e lint fmt run dev-frontend build up down clean
 
 install:  ## create ./.venv and sync dev dependencies from uv.lock
 	cd backend && uv sync --extra dev --extra cv
@@ -61,6 +61,14 @@ lint:
 
 fmt:
 	cd backend && uv run ruff check --fix . && uv run ruff format .
+
+dev-frontend:  ## vite dev server on :5173, proxying /api to the running app
+	@# The whole repo is mounted, not just frontend/: vite.config.ts reads the
+	@# repo-root .env one level up to learn which port to proxy /api to.
+	@docker run --rm --network host -v "$(PWD):/repo" -w /repo/frontend \
+	  --user "$$(id -u):$$(id -g)" -e HOME=/tmp \
+	  node:20-alpine \
+	  sh -c 'npm i --no-audit --no-fund >/dev/null 2>&1 && npx vite --host'
 
 run:  ## run the API locally against ./data (frontend served by vite separately)
 	cd backend && DATA_DIR=../data uv run uvicorn digicloset.main:app --reload \

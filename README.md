@@ -29,6 +29,10 @@ That is the intended client — leave `COOKIE_SECURE=false` unless you have put
 the app behind TLS, or the session cookie will never come back and login will
 appear to silently fail.
 
+That is everything a deployment needs. To work *on* the app — a reloading API,
+the SPA dev server, and the three test suites — see [Development](#development)
+and [Tests](#tests).
+
 ### Changing the port
 
 If 8000 is already taken on your machine, set `DIGICLOSET_PORT` in `.env`:
@@ -185,17 +189,16 @@ If you have no shell on the box, set `ADMIN_TOKEN` and use
 ## Commands
 
 ```bash
-make install     # create ./.venv (repo root, not backend/) and sync deps
-make test        # pytest, no ML model needed -- a fake provider stands in
-make e2e         # Playwright browser tests against a running container
-make lint        # ruff
-make up / down   # docker compose
-make run         # run the API locally against ./data
+make install       # create ./.venv (repo root, not backend/) and sync deps
+make test          # pytest -- no ML model needed, a fake provider stands in
+make test-frontend # vitest, in the node:20 image
+make e2e           # Playwright, against a running container
+make lint / fmt    # ruff
+make build         # docker compose build
+make up / down     # docker compose
+make run           # the API locally against ./data
+make dev-frontend  # vite dev server on :5173
 ```
-
-`make e2e` deliberately runs phone-shaped and in a non-secure context, because
-that is the real deployment: served over plain HTTP on a LAN address, where
-some web APIs available on `localhost` simply do not exist.
 
 Inside the container:
 
@@ -206,6 +209,131 @@ docker compose exec app digicloset verify
 docker compose exec app digicloset create-user EMAIL
 docker compose exec app digicloset housekeeping
 ```
+
+---
+
+## Development
+
+### The Python side
+
+```bash
+make install     # -> ./.venv at the REPO ROOT, not backend/
+make run         # uvicorn --reload against ./data, on DIGICLOSET_PORT
+```
+
+The virtualenv deliberately lives one level above the Python project:
+`UV_PROJECT_ENVIRONMENT=../.venv` in the Makefile puts it at `./.venv`, where
+`uv` would otherwise create `backend/.venv`. Run `uv` by hand from `backend/`
+without that variable and you will silently get a second, stray environment.
+
+`make install` syncs the `dev` and `cv` extras but not `ml`: `rembg` and
+`onnxruntime` are heavy, and the test suite substitutes a fake
+background-removal provider anyway, so neither the packages nor the model
+weights are needed to work on the app. Only the Docker image installs
+`--extra ml`, and only it bakes the weights.
+
+### The frontend
+
+**Node must be 18+; Vite 6 refuses anything older.** On a host whose system
+node predates that, every frontend command has to go through the build image —
+which is what these targets already do, so they work either way:
+
+```bash
+make dev-frontend   # vite on :5173, /api proxied to the running container
+make test-frontend  # vitest
+docker run --rm -v "$(pwd)/frontend:/app" -w /app node:20-alpine npx tsc -b
+```
+
+`make dev-frontend` mounts the whole repo rather than just `frontend/`, because
+`vite.config.ts` reads the repo-root `.env` one level up to learn which port to
+proxy `/api` to. Start the API first (`make up`, or `make run`), then the dev
+server: hot reload for the SPA, real API behind it, and the session cookie
+behaves the same as in production because both are same-origin through the
+proxy.
+
+### Building
+
+```bash
+make build          # docker compose build
+```
+
+Two stages. The first builds the SPA with `npm ci && npm run build`; the second
+is the Python runtime, and copies `dist/` into `src/digicloset/static/` so
+FastAPI serves the app and `/api` from one origin.
+
+The image is ~2.1GB, most of it model weights baked in at build time so the
+container needs no network at runtime and a cold start is not a download. Two
+things about that bake are load-bearing and easy to undo by accident:
+
+- `/models` is **read-only at runtime** (compose overrides the uid), so a model
+  that is not baked can never fetch itself later. Adding one means editing the
+  Dockerfile, not the config.
+- Weights are written mode 600 by pooch during a root build, so the Dockerfile
+  re-opens them with `chmod -R a+rX`. Without it the runtime uid cannot read
+  them and every cutout fails with an opaque onnxruntime "system error number
+  13". `/cache` gets the same treatment, after the rembg import, or numba
+  raises at import and rembg drops off the provider list — check
+  `/api/health` for `providers` when cutouts stop working.
+
+> `docker compose up -d --build` prints the container lines even when the image
+> build failed, leaving the previous image running. Grep the output for
+> `ERROR`, not just the last line.
+
+---
+
+## Tests
+
+Three layers, cheapest first. Nothing here needs a model or an API key.
+
+```bash
+make test           # pytest        ~180 tests, ~25s
+make test-frontend  # vitest         ~70 tests, ~2s
+make e2e            # Playwright       3 specs, ~9s (needs `make up` first)
+```
+
+**`make test` — the API.** Runs against `./.venv` with a fake
+background-removal provider swapped in after startup, so the whole pipeline is
+exercised end to end without a 977MB download or seconds of inference per test.
+Each test gets its own `tmp_path` data directory. A test asserts that no stored
+path begins with `/`, which is what keeps the data tree copyable between hosts.
+
+**`make test-frontend` — the client's own logic.** Runs in the `node:20` image
+because the frontend toolchain will not run on an older system node. No server,
+no browser: it covers the upload queue's retry and idempotency, the triage
+decision path, and the closet and outfit edit forms — the code that has
+historically broken, and that a browser test can only reach by paying for a
+real upload and cutout first.
+
+**`make e2e` — the real thing in a real browser.** Phone-shaped (iPhone 13,
+WebKit) and deliberately in a **non-secure context**, because that is the
+actual deployment: plain HTTP on a LAN address, where a handful of web APIs
+that exist on `localhost` are simply `undefined`. The suite deletes
+`Crypto.prototype.randomUUID` to reproduce it — that bug made "choose photos"
+do nothing at all, with no error.
+
+It runs `workers: 1` on purpose. Every spec's cutouts queue behind the same
+single server worker, so parallel browsers buy no speed and only make
+interactions flaky.
+
+### Choosing a model for the browser suite
+
+`make e2e` recreates the app container with a chosen provider first:
+
+```bash
+make e2e                            # u2net   -- the default, ~9s
+make e2e E2E_BG_PROVIDER=bria       # bria    -- the production path, ~60s
+make e2e E2E_TIMEOUT_MS=600000      # raise the ceiling for a slow host
+```
+
+The specs assert flow, not cutout quality, and u2net's ~0.2s a photo against
+bria's ~10s is the difference between a suite that can grow and one that
+cannot. Run it against `bria` before trusting a change to the imaging pipeline.
+
+Two consequences. The container is left running whichever provider the last run
+chose, so `docker compose up -d` afterwards to put your `.env` one back. And
+waits that depend on a cutout read `E2E_TIMEOUT_MS` (default five minutes)
+rather than a figure computed from the current number of specs — that
+arithmetic goes stale the moment a spec is added.
 
 ---
 
@@ -224,7 +352,10 @@ backend/src/digicloset/
     pipeline.py    the per-item processing job
     compose.py     flat-lay layout (also served at /api/layout-rules)
     tryon.py       anchor-based on-body compositing
+backend/tests/     pytest; conftest.py holds the fake provider and fixtures
 frontend/src/      React + Vite, mobile-first
+  **/__tests__/    vitest, colocated with what they cover
+e2e/               Playwright: its own package.json, not part of frontend/
 ```
 
 Two conventions worth knowing before changing anything:
