@@ -15,6 +15,7 @@ export default function Closet() {
   const [tab, setTab] = useState<Category | 'all'>('all')
   const [loading, setLoading] = useState(true)
   const [pickError, setPickError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     const [filed, all] = await Promise.all([
@@ -37,6 +38,22 @@ export default function Closet() {
     return () => clearInterval(t)
   }, [items, refresh])
 
+  async function recut() {
+    if (!confirm('Re-cut every item with the current background-removal model?')) return
+    setNotice(null)
+    try {
+      const { queued, skipped } = await api.recut()
+      setNotice(
+        queued
+          ? `Re-cutting ${queued} item${queued === 1 ? '' : 's'}…`
+          : `Everything is already up to date${skipped ? ` (${skipped} checked)` : ''}.`,
+      )
+      await refresh()
+    } catch (err) {
+      setPickError(err instanceof Error ? err.message : 'Could not start re-cut')
+    }
+  }
+
   function addFiles(files: File[]) {
     try {
       uploadQueue.add(files)
@@ -52,12 +69,20 @@ export default function Closet() {
     <div className="stack">
       <div className="row" style={{ justifyContent: 'space-between' }}>
         <h1 style={{ margin: 0, fontSize: 22 }}>Closet</h1>
-        <button className="chip" onClick={signOut} title={user?.email}>Sign out</button>
+        <div className="row">
+          {items.length > 0 && (
+            <button className="chip" onClick={recut} title="Re-run background removal on every item">
+              Re-cut all
+            </button>
+          )}
+          <button className="chip" onClick={signOut} title={user?.email}>Sign out</button>
+        </div>
       </div>
 
       <AddPhotosButton onFiles={addFiles} />
 
       {pickError && <div className="error">{pickError}</div>}
+      {notice && <div className="banner"><span>{notice}</span></div>}
 
       {drafts > 0 && (
         <div className="banner">

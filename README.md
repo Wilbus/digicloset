@@ -85,7 +85,8 @@ through to the next if one fails.
 
 | Provider | Enabled | Needs |
 |---|---|---|
-| `rembg` | default | nothing — U2Net runs on CPU, baked into the image |
+| `bria` | **default** | nothing — baked into the image. Best edges; ~9s/photo, ~9GB RAM |
+| `u2net` | default | nothing — baked in. ~0.2s/photo, <1GB RAM, but loses low-contrast edges |
 | `opencv` | default | nothing — GrabCut fallback, cruder |
 | `openai` | when `OPENAI_API_KEY` is set | an API key, costs per image |
 | `comfyui` | when `COMFYUI_URL` + `COMFYUI_WORKFLOW_PATH` are set | your own ComfyUI instance |
@@ -98,6 +99,19 @@ nothing is re-uploaded:
 ```
 POST /api/items/{id}/reprocess?method=comfyui
 ```
+
+Changing the default only affects new uploads. To bring an existing closet
+forward, use **Re-cut all** in the closet, or:
+
+```bash
+docker compose exec app digicloset recut [--method bria] [--email you@example.com]
+```
+
+`u2net` segments at 320x320: a 1500px photo is squashed to 320px before the mask
+is computed, so low-contrast edges — a grey garment on a grey carpet — lose
+their waistband or hem. `bria` is the default because it keeps them. It costs
+~9s and ~9GB of RAM per photo, which is why `WORKER_THREADS` defaults to 1; put
+`u2net` first in `BG_PROVIDER_PRIORITY` on a small host.
 
 For ComfyUI, point `COMFYUI_WORKFLOW_PATH` at a workflow JSON containing the
 token `__DIGICLOSET_INPUT__` where the input image filename belongs.

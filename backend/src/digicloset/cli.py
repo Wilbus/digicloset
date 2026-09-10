@@ -118,6 +118,63 @@ def create_user_cmd(
 
 
 @app.command()
+def recut(
+    method: Annotated[
+        str | None, typer.Option(help="Model to use; default is the chain's first")
+    ] = None,
+    only_stale: Annotated[
+        bool, typer.Option(help="Skip items already cut with that method")
+    ] = True,
+    email: Annotated[str | None, typer.Option(help="Limit to one account")] = None,
+) -> None:
+    """Re-cut every stored item against its archived original.
+
+    Use after changing the default model: existing items keep whatever cutout
+    they were created with until they are re-run.
+    """
+    from .imaging.bg_removal import build_chain
+    from .imaging.pipeline import process_item
+
+    settings = get_settings()
+    db, storage = _open()
+    chain = build_chain(settings)
+
+    target = chain.resolve(method) if method else (chain.names() or [None])[0]
+    if target is None or chain.get(target) is None:
+        typer.secho(
+            f"method {target!r} is not available; have: {chain.names()}",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+
+    sql = "SELECT id, bg_method, original_path FROM items WHERE status != 'draft'"
+    params: list = []
+    if email:
+        row = db.one("SELECT id FROM users WHERE email = ?", (email.strip().lower(),))
+        if row is None:
+            typer.secho(f"no account for {email}", fg=typer.colors.RED, err=True)
+            raise typer.Exit(1)
+        sql += " AND user_id = ?"
+        params.append(row["id"])
+
+    rows = [
+        r
+        for r in db.query(sql + " ORDER BY created_at", tuple(params))
+        if r["original_path"] and not (only_stale and chain.resolve(r["bg_method"] or "") == target)
+    ]
+    if not rows:
+        typer.echo("nothing to do")
+        return
+
+    typer.echo(f"re-cutting {len(rows)} item(s) with {target}")
+    with typer.progressbar(rows, label="cutting") as progress:
+        for row in progress:
+            process_item(db, storage, chain, settings.max_image_dim, row["id"], target)
+    typer.secho("done", fg=typer.colors.GREEN)
+
+
+@app.command()
 def housekeeping() -> None:
     """Sweep abandoned upload drafts and expired sessions."""
     db, storage = _open()

@@ -51,21 +51,33 @@ RUN uv sync --frozen --extra ml --extra cv
 
 # Bake the U2Net weights into the image so the container never needs network
 # access at runtime and a cold start is not a 176MB download.
+# bria-rmbg is the default (it holds low-contrast edges that u2net's 320x320
+# working resolution loses); u2net stays as a fast, low-memory fallback.
+# /models is read-only at runtime -- compose overrides the uid -- so anything
+# not baked here can never be fetched later.
 RUN mkdir -p /models && \
-    uv run python -c "from rembg import new_session; new_session('u2net')" && \
-    ls -la /models && \
-    # That import ran as root and populated /cache with root-owned subdirs.
-    # Re-open them so the (overridable) runtime uid can still write there.
+    uv run python -c "\
+from rembg import new_session; \
+[new_session(m) for m in ('bria-rmbg', 'u2net')]" && \
+    du -sh /models && \
+    # pooch writes the weights mode 600 and this ran as root, so without this
+    # the runtime uid cannot READ them: onnxruntime fails with "system error
+    # number 13" per image. Same layer, so it costs no extra size.
+    chmod -R a+rX /models && \
+    # That import also populated /cache with root-owned subdirs. Re-open them
+    # so the (overridable) runtime uid can still write there.
     chmod -R a+rwX /cache
 
 # The built SPA is served by FastAPI from the same origin as /api.
 COPY --from=frontend /build/dist ./src/digicloset/static
 
-# World-readable so the container still works when compose overrides the uid.
+# Only /data changes hands. Files written by root during the build are already
+# mode 755/644, so the (compose-overridable) runtime uid can read /models and
+# /app as they are -- and a chown -R over them would rewrite every file into a
+# new layer, duplicating gigabytes of model weights and venv for nothing.
 RUN useradd --create-home --uid 10001 digicloset \
     && mkdir -p /data \
-    && chown -R digicloset:digicloset /data /models /app \
-    && chmod -R a+rX /models /app
+    && chown -R digicloset:digicloset /data
 USER digicloset
 
 ENV PATH="/app/.venv/bin:$PATH"

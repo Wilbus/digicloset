@@ -32,11 +32,14 @@ class Settings(BaseSettings):
     # --- uploads / imaging -------------------------------------------------
     max_upload_mb: int = 0  # 0 = unlimited (see plan: full-size uploads for now)
     max_image_dim: int = 2048
-    worker_threads: int = 2
+    # One by default: the quality models hold ~9GB while running, and the cost
+    # is per concurrent job. A slow queue beats an OOM-killed worker.
+    worker_threads: int = 1
     draft_ttl_hours: int = 24
 
     # Ordered fallback chain. First available provider that succeeds wins.
-    bg_provider_priority: str = "rembg,opencv"
+    # bria first: u2net segments at 320x320 and loses low-contrast edges.
+    bg_provider_priority: str = "bria,u2net,opencv"
 
     # --- optional background-removal providers -----------------------------
     openai_api_key: str = ""

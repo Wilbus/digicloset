@@ -109,6 +109,13 @@ export const api = {
 
   deleteItem: (id: string) => request<void>(`/api/items/${id}`, { method: 'DELETE' }),
 
+  /** Re-cut the whole closet from the archived originals. */
+  recut: (method?: string) =>
+    request<{ queued: number; skipped: number; method: string }>(
+      `/api/items/recut${method ? `?method=${method}` : ''}`,
+      { method: 'POST' },
+    ),
+
   reprocess: (id: string, method?: string) =>
     request<Item>(`/api/items/${id}/reprocess${method ? `?method=${method}` : ''}`, {
       method: 'POST',

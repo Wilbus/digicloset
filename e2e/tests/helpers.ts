@@ -39,7 +39,21 @@ export async function seedCloset(page: Page) {
   await page.getByRole('button', { name: 'Bottom', exact: true }).click()
   await expect(page.getByText('All sorted')).toBeVisible()
   await page.getByRole('button', { name: 'Go to closet' }).click()
-  // Background removal has to finish before a garment can be put on.
-  await expect(page.getByText('Navy Top')).toBeVisible({ timeout: 60_000 })
-  await expect(page.getByText('Navy Bottom')).toBeVisible({ timeout: 60_000 })
+  // Background removal has to finish before a garment can be put on, and the
+  // budget has to cover the whole suite's queue, not just this seed:
+  //   bria ~10s/photo, WORKER_THREADS=1 (it needs ~9GB per concurrent job), and
+  //   every spec's uploads share that one worker -- plus a ~10s one-off ONNX
+  //   session load on the first cutout after a container restart.
+  // Three specs x 2 photos + a cold start is ~70s, which is why 60s flaked.
+  const CUTOUT_TIMEOUT = 150_000
+  await expect(page.getByText('Navy Top')).toBeVisible({ timeout: CUTOUT_TIMEOUT })
+  await expect(page.getByText('Navy Bottom')).toBeVisible({ timeout: CUTOUT_TIMEOUT })
+
+  // A name appears as soon as the item is FILED -- the closet deliberately
+  // shows it straight away with a "Cutting out..." badge. The builder only
+  // offers items whose cutout has finished, so waiting on the name alone hands
+  // back a closet you cannot yet build with. That was only ever accidentally
+  // true: u2net finished in 0.2s, so the race was never lost until bria (~10s)
+  // made it reliable.
+  await expect(page.getByText('Cutting out')).toHaveCount(0, { timeout: CUTOUT_TIMEOUT })
 }

@@ -81,6 +81,38 @@ Layout constants live in `imaging/compose.py` and are served at
 triage buttons and previews from that endpoint, so client and server geometry
 cannot drift. Previews are rendered server-side only, for the same reason.
 
+## Background removal
+
+Model choice is the biggest lever on cutout quality, and the reason is working
+resolution, not cleverness:
+
+    u2net                  320x320    0.2s   0.9GB RAM   168MB
+    birefnet-general-lite  1024x1024  6.7s   7.7GB RAM   214MB
+    bria-rmbg (default)    fixed      9.2s   9.1GB RAM   977MB
+
+u2net squashes a 1536x2048 photo to 320px before computing the mask, so a
+low-contrast boundary -- a grey garment on a grey carpet -- is not there to be
+found. That is what ate waistbands and hems. bria does NOT run at native
+resolution despite its dynamic ONNX input shape: its cost is identical at 1024px
+and 2048px input, so capping MAX_IMAGE_DIM does not make it cheaper.
+
+Consequences worth knowing:
+
+- `WORKER_THREADS` defaults to **1**. The RAM cost is per concurrent job, so 2
+  workers with bria needs ~18GB. The app warns at startup if this looks unsafe.
+- The first cutout after a restart pays a ~10s ONNX session load. The session is
+  then cached and holds ~1.65GB; an idle container that has cut nothing sits at
+  ~145MB.
+- Weights are baked at build time and `/models` is **read-only at runtime**
+  (compose overrides the uid), so a model that is not baked can never download
+  itself. `RembgProvider.available()` therefore checks the weights are present
+  AND readable with `os.access` -- pooch writes them mode 600, and `is_file()`
+  alone reports healthy for a file the runtime uid cannot read, failing later
+  with an opaque onnxruntime "system error number 13".
+- e2e timing depends on all this: the closet shows an item as soon as it is
+  FILED, with a "Cutting out..." badge, while the builder only offers items
+  whose cutout has FINISHED. Any helper that waits on a name alone is racing.
+
 ## Container gotchas
 
 `docker-compose.yml` overrides the runtime uid (`DC_UID`/`DC_GID`) so files

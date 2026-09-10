@@ -271,6 +271,62 @@ def bulk_update(
 # --- listing and delivery --------------------------------------------------
 
 
+@router.post("/recut")
+def recut_all(
+    method: str | None = None,
+    only_stale: bool = True,
+    user: User = Depends(current_user),
+    db: Database = Depends(get_db),
+    storage: Storage = Depends(get_storage),
+    chain: ProviderChain = Depends(get_chain),
+    worker: Worker = Depends(get_worker),
+    settings: Settings = Depends(get_settings),
+) -> dict:
+    """Re-cut the whole closet against the archived originals.
+
+    Changing the default model only affects new uploads, so this exists to bring
+    an existing closet forward without re-photographing anything.
+
+    ``only_stale`` skips items already cut with the target method, which makes
+    running this twice cheap and makes it safe to offer as a plain button.
+    """
+    target = chain.resolve(method) if method else (chain.names() or [None])[0]
+    if target is None:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE, "no background-removal provider is available"
+        )
+    if chain.get(target) is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"method {target!r} is not available; have: {chain.names()}",
+        )
+
+    rows = db.query(
+        "SELECT id, bg_method, original_path FROM items"
+        " WHERE user_id = ? AND status != 'draft' ORDER BY created_at",
+        (user.id,),
+    )
+
+    queued, skipped = 0, 0
+    for row in rows:
+        # An item with no archived original cannot be re-cut; skipping beats
+        # failing the whole batch for one bad row.
+        if not row["original_path"]:
+            skipped += 1
+            continue
+        if only_stale and chain.resolve(row["bg_method"] or "") == target:
+            skipped += 1
+            continue
+        db.execute(
+            "UPDATE items SET status='processing', error=NULL, updated_at=? WHERE id=?",
+            (utcnow(), row["id"]),
+        )
+        worker.submit(process_item, db, storage, chain, settings.max_image_dim, row["id"], target)
+        queued += 1
+
+    return {"queued": queued, "skipped": skipped, "method": target}
+
+
 @router.get("", response_model=list[ItemOut])
 def list_items(
     category: Category | None = None,

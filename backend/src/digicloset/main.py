@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from . import __version__
 from .config import Settings, get_settings
 from .db import Database
-from .imaging.bg_removal import build_chain
+from .imaging.bg_removal import build_chain, warn_about_memory
 from .imaging.ingest import register_heif
 from .maintenance import run_housekeeping
 from .storage import Storage
@@ -55,6 +55,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             settings.data_dir,
             app.state.chain.names() or "NONE",
         )
+        # Name what is configured but unusable. Weights are baked at build time
+        # and /models is read-only at runtime, so an unbaked model can never
+        # recover on its own -- saying so once here beats a PermissionError per
+        # image that points at pooch rather than the cause.
+        if unavailable := [n for n in settings.provider_order if n not in app.state.chain.names()]:
+            log.warning(
+                "configured but unavailable: %s (missing weights, dependencies or configuration)",
+                ", ".join(unavailable),
+            )
+        if warning := warn_about_memory(app.state.chain, settings.worker_threads):
+            log.warning(warning)
         run_housekeeping(app.state.db, app.state.storage, settings.draft_ttl_hours)
 
         try:
