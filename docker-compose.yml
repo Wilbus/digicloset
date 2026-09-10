@@ -4,7 +4,11 @@ services:
     image: digicloset:latest
     restart: unless-stopped
     ports:
-      - "${PORT:-8000}:8000"
+      # Host port only. The container always listens on 8000 internally, so
+      # nothing inside the image needs to change to move it.
+      # To restrict it to this machine, make the left side
+      # 127.0.0.1:${DIGICLOSET_PORT:-8000} -- but then a phone cannot reach it.
+      - "${DIGICLOSET_PORT:-8000}:8000"
     # Run as the invoking host user: ./data is a plain bind mount, and files
     # written into it should belong to whoever backs the directory up. Override
     # via DC_UID/DC_GID in .env if your host user is not 1000.

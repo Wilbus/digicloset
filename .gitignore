@@ -30,6 +30,7 @@ htmlcov/
 node_modules/
 frontend/dist/
 frontend/.vite/
+*.tsbuildinfo
 
 # ML models — baked into the image at build time, not vendored
 models/

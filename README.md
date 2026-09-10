@@ -29,6 +29,23 @@ That is the intended client — leave `COOKIE_SECURE=false` unless you have put
 the app behind TLS, or the session cookie will never come back and login will
 appear to silently fail.
 
+### Changing the port
+
+If 8000 is already taken on your machine, set `DIGICLOSET_PORT` in `.env`:
+
+```bash
+sed -i 's/^DIGICLOSET_PORT=.*/DIGICLOSET_PORT=8420/' .env
+docker compose up -d      # no rebuild needed
+```
+
+Only the published host port moves. The container still listens on 8000
+internally, so the image is unchanged and `make up`, `make run` and `make e2e`
+all pick the new port up from `.env` automatically.
+
+The variable is namespaced rather than a bare `PORT` on purpose: Compose lets
+the shell environment override `.env`, and a `PORT` exported by some other tool
+in your shell would silently move the app out from under you.
+
 ---
 
 ## How uploading works
