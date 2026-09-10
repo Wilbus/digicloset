@@ -1,0 +1,244 @@
+"""Outfit layout: flat-lay geometry, on-body fitting, and saved outfits."""
+
+from __future__ import annotations
+
+import io
+
+import pytest
+from PIL import Image
+
+from conftest import make_photo
+from digicloset.imaging.compose import BANDS, CANVAS, fit_into, plan
+from digicloset.imaging.tryon import (
+    DEFAULT_TRYON,
+    MissingAnchors,
+    resolve_points,
+    target_box,
+)
+from digicloset.models import Category
+from test_items import upload
+
+ANCHORS = {
+    "head_top": {"x": 0.50, "y": 0.05},
+    "shoulder_l": {"x": 0.36, "y": 0.18},
+    "shoulder_r": {"x": 0.64, "y": 0.18},
+    "chest": {"x": 0.50, "y": 0.28},
+    "waist": {"x": 0.50, "y": 0.45},
+    "hips": {"x": 0.50, "y": 0.54},
+    "ankle_l": {"x": 0.45, "y": 0.95},
+    "ankle_r": {"x": 0.55, "y": 0.95},
+}
+
+
+def garment(size=(300, 400)) -> Image.Image:
+    img = Image.new("RGBA", size, (0, 0, 0, 0))
+    img.paste((40, 90, 180, 255), (10, 10, size[0] - 10, size[1] - 10))
+    return img
+
+
+# --- flat-lay geometry -----------------------------------------------------
+
+
+def test_fit_preserves_aspect_ratio():
+    x, y, w, h = fit_into((100, 200), (0, 0, 400, 400))
+    assert (w, h) == (200, 400)
+    assert x == 100 and y == 0  # centred horizontally, fills vertically
+
+
+def test_bands_run_head_to_toe_without_overlapping():
+    order = [Category.HAT, Category.TOP, Category.BOTTOM, Category.SHOES]
+    for upper, lower in zip(order, order[1:], strict=False):
+        assert BANDS[upper].y1 <= BANDS[lower].y0, f"{upper} overlaps {lower}"
+
+
+def test_paint_order_puts_top_over_bottom_and_hat_last():
+    z = {c: b.z for c, b in BANDS.items()}
+    assert z[Category.BOTTOM] < z[Category.TOP] < z[Category.SHOES] < z[Category.HAT]
+
+
+def test_each_garment_lands_inside_its_band():
+    for category in Category:
+        (p,) = plan([(category, garment(), None)])
+        bx0, by0, bx1, by1 = BANDS[category].to_px(CANVAS)
+        assert bx0 <= p.x and p.x + p.width <= bx1 + 1
+        assert by0 <= p.y and p.y + p.height <= by1 + 1
+
+
+def test_overrides_move_and_scale_a_garment():
+    base = plan([(Category.TOP, garment(), None)])[0]
+    moved = plan([(Category.TOP, garment(), {"x": 0.5, "y": 0.5, "scale": 2.0})])[0]
+    assert moved.width == base.width * 2
+    assert abs((moved.x + moved.width / 2) - CANVAS[0] * 0.5) <= 1
+
+
+# --- on-body fitting -------------------------------------------------------
+
+
+def test_anchor_points_resolve_to_body_measurements():
+    pts = resolve_points(ANCHORS, (600, 1000))
+    assert pts["span"] == pytest.approx(168.0)
+    assert pts["mid_x"] == pytest.approx(300.0)
+    assert pts["body_h"] == pytest.approx(900.0)
+
+
+def test_missing_anchors_are_reported_not_guessed():
+    with pytest.raises(MissingAnchors, match="waist"):
+        resolve_points({k: v for k, v in ANCHORS.items() if k != "waist"}, (600, 1000))
+
+
+def test_garments_are_placed_on_the_right_part_of_the_body():
+    size = (600, 1000)
+    pts = resolve_points(ANCHORS, size)
+    top = target_box(Category.TOP, pts, size)
+    bottom = target_box(Category.BOTTOM, pts, size)
+    shoes = target_box(Category.SHOES, pts, size)
+    hat = target_box(Category.HAT, pts, size)
+
+    # A top starts at the shoulders and ends around the hips.
+    assert top[1] < pts["shoulder"] and top[3] >= pts["hips"]
+    # Bottoms start at the waist and run toward the ankles.
+    assert bottom[1] <= pts["waist"] + 1 and bottom[3] >= pts["ankle"]
+    # Shoes sit at the ankle, hat above the crown.
+    assert shoes[1] <= pts["ankle"] + 1
+    assert hat[3] <= pts["head_top"] + pts["body_h"] * 0.05
+    # Everything is centred on the body.
+    for box in (top, bottom, shoes, hat):
+        assert abs((box[0] + box[2]) / 2 - pts["mid_x"]) <= 1
+
+
+def test_tryon_render_returns_a_photo_sized_image():
+    person = Image.new("RGB", (600, 1000), (200, 200, 200))
+    out = DEFAULT_TRYON.render(person, [(Category.TOP, garment(), None)], ANCHORS)
+    assert out.size == (600, 1000)
+    assert out.mode == "RGB"
+
+
+# --- API -------------------------------------------------------------------
+
+
+def ready_item(client, drain, category: str, fg=(40, 90, 180)) -> str:
+    item_id = upload(client, data=make_photo(fg=fg)).json()["id"]
+    drain()
+    client.patch(f"/api/items/{item_id}", json={"category": category})
+    return item_id
+
+
+def test_layout_rules_expose_the_category_list(auth_client):
+    rules = auth_client.get("/api/layout-rules").json()
+    assert [c["slug"] for c in rules["categories"]] == ["hat", "top", "bottom", "shoes"]
+    assert rules["canvas"] == {"width": CANVAS[0], "height": CANVAS[1]}
+    # The client needs the same geometry the server renders with.
+    assert all("band" in c and "z" in c["band"] for c in rules["categories"])
+
+
+def test_flatlay_preview_renders(auth_client, drain):
+    ids = [ready_item(auth_client, drain, c) for c in ("top", "bottom")]
+    resp = auth_client.post("/api/preview/flatlay", json={"item_ids": ids})
+    assert resp.status_code == 200
+    assert resp.headers["content-type"] == "image/png"
+    img = Image.open(io.BytesIO(resp.content))
+    assert img.size == CANVAS
+    # White background, garments in the middle.
+    assert img.convert("RGB").getpixel((5, 5)) == (255, 255, 255)
+
+
+def test_preview_refuses_another_users_item(auth_client, drain, client):
+    mine = ready_item(auth_client, drain, "top")
+    auth_client.post("/api/auth/logout")
+    client.post("/api/auth/register", json={"email": "x@example.com", "password": "hunter2hunter2"})
+    assert client.post("/api/preview/flatlay", json={"item_ids": [mine]}).status_code == 404
+
+
+def test_preview_on_person_requires_anchors(auth_client, drain, settings):
+    item_id = ready_item(auth_client, drain, "top")
+    person = auth_client.post(
+        "/api/persons", files={"file": ("me.jpg", make_photo(size=(600, 1000)), "image/jpeg")}
+    ).json()
+
+    unmarked = auth_client.post(
+        "/api/preview/person", json={"item_ids": [item_id], "person_id": person["id"]}
+    )
+    assert unmarked.status_code == 409
+    assert "anchors" in unmarked.json()["detail"]
+
+    auth_client.patch(f"/api/persons/{person['id']}", json={"anchors": ANCHORS})
+    marked = auth_client.post(
+        "/api/preview/person", json={"item_ids": [item_id], "person_id": person["id"]}
+    )
+    assert marked.status_code == 200
+    rendered = Image.open(io.BytesIO(marked.content))
+    # Rendered at the working-copy size (long edge capped by MAX_IMAGE_DIM to
+    # bound memory), with the photo's aspect ratio preserved.
+    assert max(rendered.size) == settings.max_image_dim
+    assert rendered.width / rendered.height == pytest.approx(600 / 1000, abs=0.01)
+
+
+def test_first_person_photo_becomes_the_default(auth_client):
+    first = auth_client.post(
+        "/api/persons", files={"file": ("a.jpg", make_photo(), "image/jpeg")}
+    ).json()
+    second = auth_client.post(
+        "/api/persons", files={"file": ("b.jpg", make_photo(), "image/jpeg")}
+    ).json()
+    assert first["is_default"] is True
+    assert second["is_default"] is False
+
+    auth_client.patch(f"/api/persons/{second['id']}", json={"is_default": True})
+    people = {p["id"]: p["is_default"] for p in auth_client.get("/api/persons").json()}
+    assert people[second["id"]] is True
+    assert people[first["id"]] is False
+
+
+def test_unknown_anchor_names_are_rejected(auth_client):
+    person = auth_client.post(
+        "/api/persons", files={"file": ("me.jpg", make_photo(), "image/jpeg")}
+    ).json()
+    resp = auth_client.patch(
+        f"/api/persons/{person['id']}", json={"anchors": {"elbow": {"x": 0.5, "y": 0.5}}}
+    )
+    assert resp.status_code == 422
+
+
+# --- saved outfits ---------------------------------------------------------
+
+
+def test_outfit_round_trip(auth_client, drain):
+    top = ready_item(auth_client, drain, "top")
+    bottom = ready_item(auth_client, drain, "bottom")
+
+    created = auth_client.post(
+        "/api/outfits",
+        json={
+            "name": "Friday",
+            "items": [
+                {"item_id": top, "scale": 1.1, "x": 0.5, "y": 0.3},
+                {"item_id": bottom},
+            ],
+        },
+    ).json()
+    assert created["name"] == "Friday"
+    assert len(created["items"]) == 2
+
+    fetched = auth_client.get(f"/api/outfits/{created['id']}").json()
+    saved_top = next(i for i in fetched["items"] if i["item_id"] == top)
+    assert saved_top["scale"] == pytest.approx(1.1)
+    assert saved_top["x"] == pytest.approx(0.5)
+
+    auth_client.put(
+        f"/api/outfits/{created['id']}",
+        json={"name": "Saturday", "items": [{"item_id": bottom}]},
+    )
+    updated = auth_client.get(f"/api/outfits/{created['id']}").json()
+    assert updated["name"] == "Saturday"
+    assert [i["item_id"] for i in updated["items"]] == [bottom]
+
+    assert auth_client.delete(f"/api/outfits/{created['id']}").status_code == 204
+    assert auth_client.get(f"/api/outfits/{created['id']}").status_code == 404
+
+
+def test_outfit_cannot_reference_another_users_item(auth_client, drain, client):
+    mine = ready_item(auth_client, drain, "top")
+    auth_client.post("/api/auth/logout")
+    client.post("/api/auth/register", json={"email": "y@example.com", "password": "hunter2hunter2"})
+    resp = client.post("/api/outfits", json={"name": "Theft", "items": [{"item_id": mine}]})
+    assert resp.status_code == 404

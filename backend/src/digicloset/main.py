@@ -74,10 +74,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.state.settings = settings
 
-    from .routers import auth, items
+    from .routers import auth, items, outfits, persons, preview
 
     app.include_router(auth.router)
     app.include_router(items.router)
+    app.include_router(persons.router)
+    app.include_router(outfits.router)
+    app.include_router(preview.router)
 
     @app.get("/api/health")
     def health() -> JSONResponse:
