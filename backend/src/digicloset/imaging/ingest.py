@@ -218,8 +218,8 @@ def color_name(rgb: tuple[int, int, int]) -> str:
         rh, rs, rv = colorsys.rgb_to_hsv(*[c / 255 for c in ref])
         score = (
             _hue_gap(hue, rh * 360) / 180.0  # dominant term
-            + abs(v - rv) * 0.60             # separates Navy / Blue / Light Blue
-            + abs(s - rs) * 0.35             # separates Beige / Tan / Brown
+            + abs(v - rv) * 0.60  # separates Navy / Blue / Light Blue
+            + abs(s - rs) * 0.35  # separates Beige / Tan / Brown
         )
         if best_score is None or score < best_score:
             best_name, best_score = name, score

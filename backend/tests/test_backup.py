@@ -20,12 +20,13 @@ from test_items import upload
 
 
 def seed(client, drain, count: int = 3) -> list[str]:
-    ids = []
-    for i, category in enumerate(["top", "bottom", "shoes"][:count]):
-        item_id = upload(client, data=make_photo(fg=(30 + i * 40, 80, 160))).json()["id"]
-        ids.append(item_id)
+    categories = ["top", "bottom", "shoes"][:count]
+    ids = [
+        upload(client, data=make_photo(fg=(30 + i * 40, 80, 160))).json()["id"]
+        for i in range(len(categories))
+    ]
     drain()
-    for item_id, category in zip(ids, ["top", "bottom", "shoes"], strict=False):
+    for item_id, category in zip(ids, categories, strict=True):
         client.patch(f"/api/items/{item_id}", json={"category": category})
     return ids
 
@@ -63,9 +64,7 @@ def test_backup_round_trip_survives_a_wiped_data_dir(auth_client, drain, setting
 
 def test_manifest_records_what_is_inside(auth_client, drain, settings):
     seed(auth_client, drain)
-    archive = backup_mod.create(
-        auth_client.app_state.db, Storage(settings.data_dir)
-    )
+    archive = backup_mod.create(auth_client.app_state.db, Storage(settings.data_dir))
     manifest = backup_mod.read_manifest(archive)
 
     assert manifest["schema_version"] == 1
@@ -167,9 +166,7 @@ def test_admin_backup_requires_the_right_token(client, settings, drain):
     client.app.state.settings = settings
 
     assert client.post("/api/admin/backup").status_code == 401
-    assert client.post(
-        "/api/admin/backup", headers={"X-Admin-Token": "wrong"}
-    ).status_code == 401
+    assert client.post("/api/admin/backup", headers={"X-Admin-Token": "wrong"}).status_code == 401
 
     created = client.post("/api/admin/backup", headers={"X-Admin-Token": "s3cret"})
     assert created.status_code == 200

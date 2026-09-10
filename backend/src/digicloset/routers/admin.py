@@ -68,9 +68,7 @@ def download_backup(name: str, storage: Storage = Depends(get_storage)) -> FileR
 
 
 @router.get("/verify", dependencies=[Depends(require_admin)])
-def verify_files(
-    db: Database = Depends(get_db), storage: Storage = Depends(get_storage)
-) -> dict:
+def verify_files(db: Database = Depends(get_db), storage: Storage = Depends(get_storage)) -> dict:
     report = backup_mod.verify(db, storage)
     return {
         "ok": report.ok,

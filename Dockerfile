@@ -35,7 +35,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # compose, so these must be writable by *any* user, like /tmp.
 RUN mkdir -p /cache/numba /cache/mpl && chmod -R 1777 /cache
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+# uv from PyPI rather than ghcr.io: rebuilding on a new host is part of the
+# migration story, and depending on a second registry is one more thing that
+# can be unreachable when you most need the rebuild to work.
+RUN pip install --no-cache-dir "uv==0.11.3"
 
 WORKDIR /app
 

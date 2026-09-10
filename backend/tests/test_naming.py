@@ -85,6 +85,7 @@ def test_whitespace_only_name_falls_back_to_an_auto_name(auth_client, drain):
 # These names are user-facing (they become item names), so the mapping is
 # pinned. Hue must dominate: a slate blue is Navy, never Purple.
 
+
 @pytest.mark.parametrize(
     ("rgb", "expected"),
     [
