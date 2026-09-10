@@ -8,6 +8,7 @@ sideways garments).
 
 from __future__ import annotations
 
+import colorsys
 import io
 from collections import Counter
 from pathlib import Path
@@ -116,11 +117,19 @@ def make_thumbnail(rgb: Image.Image, size: int = THUMB_SIZE) -> Image.Image:
 
 # Deliberately small and wardrobe-shaped: these become item names, so "Navy"
 # and "Beige" are more useful than a precise but unfamiliar colour term.
-_PALETTE: list[tuple[str, tuple[int, int, int]]] = [
-    ("Black", (20, 20, 22)),
-    ("Charcoal", (60, 62, 66)),
-    ("Grey", (140, 142, 146)),
-    ("White", (245, 245, 243)),
+#
+# Split into achromatic (matched on lightness) and chromatic (matched on hue).
+# Matching everything by RGB distance instead gets hue badly wrong -- a slate
+# blue at hue 224 deg lands nearer "Purple" than "Navy" in RGB space, because
+# the channel arithmetic ignores that purple's defining trait is R > G.
+_NEUTRALS: list[tuple[str, float]] = [
+    ("Black", 0.10),
+    ("Charcoal", 0.28),
+    ("Grey", 0.55),
+    ("White", 0.95),
+]
+
+_CHROMATICS: list[tuple[str, tuple[int, int, int]]] = [
     ("Cream", (238, 228, 205)),
     ("Beige", (206, 185, 152)),
     ("Brown", (110, 78, 50)),
@@ -138,6 +147,11 @@ _PALETTE: list[tuple[str, tuple[int, int, int]]] = [
     ("Pink", (226, 152, 176)),
     ("Purple", (108, 66, 150)),
 ]
+
+# Below this saturation a colour reads as a neutral regardless of its hue.
+_NEUTRAL_SAT = 0.16
+# Below this brightness everything reads as black.
+_BLACK_VALUE = 0.13
 
 
 def dominant_color(rgba: Image.Image) -> tuple[int, int, int] | None:
@@ -171,16 +185,42 @@ def to_hex(rgb: tuple[int, int, int]) -> str:
     return "#{:02x}{:02x}{:02x}".format(*rgb)
 
 
+def _hue_gap(a: float, b: float) -> float:
+    """Shortest distance between two hues on the colour wheel, in degrees."""
+    return min(abs(a - b), 360 - abs(a - b))
+
+
 def color_name(rgb: tuple[int, int, int]) -> str:
     """Nearest wardrobe colour name.
 
-    Channel weights approximate human luminance sensitivity, so a near-black
-    navy reads as "Navy" rather than snapping to "Black".
+    Hue is matched first and lightness only breaks ties, which is what keeps
+    "Navy", "Blue" and "Light Blue" apart while never confusing any of them
+    with "Purple".
     """
-    r, g, b = rgb
-    best_name, best_dist = "Grey", None
-    for name, (pr, pg, pb) in _PALETTE:
-        dist = 2 * (r - pr) ** 2 + 4 * (g - pg) ** 2 + 3 * (b - pb) ** 2
-        if best_dist is None or dist < best_dist:
-            best_name, best_dist = name, dist
+    h, s, v = colorsys.rgb_to_hsv(*[c / 255 for c in rgb])
+    hue = h * 360
+
+    # Near-black has wildly unreliable saturation -- a handful of quantisation
+    # levels between the channels reads as a strong hue -- so lightness decides
+    # first. Without this, a black tee at (18,20,24) comes out "Navy".
+    if v < _BLACK_VALUE:
+        return "Black"
+
+    # Washed-out colours are neutrals, whatever hue survives the noise.
+    if s < _NEUTRAL_SAT:
+        # A warm, pale, faintly saturated colour is cream rather than white.
+        if v > 0.82 and s > 0.06 and (hue < 70 or hue > 320):
+            return "Cream"
+        return min(_NEUTRALS, key=lambda n: abs(v - n[1]))[0]
+
+    best_name, best_score = "Grey", None
+    for name, ref in _CHROMATICS:
+        rh, rs, rv = colorsys.rgb_to_hsv(*[c / 255 for c in ref])
+        score = (
+            _hue_gap(hue, rh * 360) / 180.0  # dominant term
+            + abs(v - rv) * 0.60             # separates Navy / Blue / Light Blue
+            + abs(s - rs) * 0.35             # separates Beige / Tan / Brown
+        )
+        if best_score is None or score < best_score:
+            best_name, best_score = name, score
     return best_name

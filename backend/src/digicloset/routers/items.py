@@ -40,6 +40,21 @@ VARIANTS = {
     "original": "original_path",
 }
 
+# Python's mimetypes table does not know webp or heic on a slim base image, and
+# FileResponse would fall back to application/octet-stream.
+MEDIA_TYPES = {
+    ".webp": "image/webp",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".heic": "image/heic",
+    ".heif": "image/heif",
+    ".avif": "image/avif",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+    ".tiff": "image/tiff",
+}
+
 
 def _row_to_item(row: sqlite3.Row) -> ItemOut:
     return ItemOut(
@@ -311,7 +326,11 @@ def get_item_image(
     if not path.is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "image file is missing")
     # Private to one user; never let a shared cache hold it.
-    return FileResponse(path, headers={"Cache-Control": "private, max-age=86400"})
+    return FileResponse(
+        path,
+        media_type=MEDIA_TYPES.get(path.suffix.lower()),
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 @router.post("/{item_id}/reprocess", response_model=ItemOut)

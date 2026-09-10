@@ -260,3 +260,16 @@ def test_failed_processing_after_triage_marks_the_item_failed(auth_client, drain
     auth_client.post(f"/api/items/{item_id}/reprocess")
     drain()
     assert auth_client.get(f"/api/items/{item_id}").json()["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    ("variant", "content_type"),
+    [("thumb", "image/webp"), ("white", "image/jpeg"), ("cutout", "image/png")],
+)
+def test_image_variants_declare_their_real_content_type(auth_client, drain, variant, content_type):
+    """Python's mimetypes table lacks webp on a slim base image, which would
+    otherwise serve thumbnails as application/octet-stream."""
+    item_id = upload(auth_client).json()["id"]
+    drain()
+    resp = auth_client.get(f"/api/items/{item_id}/image/{variant}")
+    assert resp.headers["content-type"] == content_type

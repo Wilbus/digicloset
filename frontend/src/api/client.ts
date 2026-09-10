@@ -1,4 +1,4 @@
-import type { Category, Item, User } from './types'
+import type { Category, Item, LayoutRules, Outfit, OutfitItem, Person, Point, User } from './types'
 
 export class ApiError extends Error {
   constructor(
@@ -83,4 +83,57 @@ export const api = {
 
   imageUrl: (id: string, variant: 'thumb' | 'white' | 'cutout' | 'original') =>
     `/api/items/${id}/image/${variant}`,
+
+  // --- people -------------------------------------------------------------
+  listPersons: () => request<Person[]>('/api/persons'),
+
+  uploadPerson: (file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return request<Person>('/api/persons', { method: 'POST', body: form })
+  },
+
+  updatePerson: (
+    id: string,
+    patch: { name?: string; is_default?: boolean; anchors?: Record<string, Point> },
+  ) => request<Person>(`/api/persons/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
+
+  deletePerson: (id: string) => request<void>(`/api/persons/${id}`, { method: 'DELETE' }),
+
+  personImageUrl: (id: string) => `/api/persons/${id}/image`,
+
+  // --- outfits ------------------------------------------------------------
+  listOutfits: () => request<Outfit[]>('/api/outfits'),
+
+  saveOutfit: (body: { name: string; person_photo_id?: string | null; items: OutfitItem[] }) =>
+    request<Outfit>('/api/outfits', { method: 'POST', body: JSON.stringify(body) }),
+
+  deleteOutfit: (id: string) => request<void>(`/api/outfits/${id}`, { method: 'DELETE' }),
+
+  // --- preview ------------------------------------------------------------
+  layoutRules: () => request<LayoutRules>('/api/layout-rules'),
+
+  /**
+   * Renders server-side and hands back a blob URL.
+   *
+   * Deliberately not mirrored client-side: the server owns the layout maths,
+   * so a preview can never disagree with the outfit that gets saved.
+   */
+  async preview(
+    kind: 'flatlay' | 'person',
+    body: { item_ids: string[]; person_id?: string; overrides?: Record<string, object> },
+  ): Promise<string> {
+    const resp = await fetch(`/api/preview/${kind}`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+    if (!resp.ok) {
+      let detail = resp.statusText
+      try { detail = (await resp.json()).detail ?? detail } catch { /* keep status */ }
+      throw new ApiError(resp.status, detail)
+    }
+    return URL.createObjectURL(await resp.blob())
+  },
 }

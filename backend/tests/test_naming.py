@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import pytest
+
 from conftest import make_photo
+from digicloset.imaging.ingest import color_name
 from test_items import upload
 
 
@@ -76,3 +79,33 @@ def test_whitespace_only_name_falls_back_to_an_auto_name(auth_client, drain):
     assert resp.status_code == 200
     assert resp.json()["name_source"] == "auto"
     assert resp.json()["name"].endswith("Hat")
+
+
+# --- colour matching -------------------------------------------------------
+# These names are user-facing (they become item names), so the mapping is
+# pinned. Hue must dominate: a slate blue is Navy, never Purple.
+
+@pytest.mark.parametrize(
+    ("rgb", "expected"),
+    [
+        ((18, 20, 24), "Black"),
+        ((0, 0, 0), "Black"),
+        ((60, 62, 66), "Charcoal"),
+        ((150, 152, 156), "Grey"),
+        ((245, 245, 243), "White"),
+        ((238, 228, 205), "Cream"),
+        ((34, 48, 92), "Navy"),
+        ((66, 84, 132), "Navy"),
+        ((52, 96, 186), "Blue"),
+        ((140, 187, 226), "Light Blue"),
+        ((108, 66, 150), "Purple"),
+        ((190, 40, 40), "Red"),
+        ((58, 132, 68), "Green"),
+        ((226, 194, 64), "Yellow"),
+        ((206, 185, 152), "Beige"),
+        ((110, 78, 50), "Brown"),
+        ((226, 152, 176), "Pink"),
+    ],
+)
+def test_colour_names_match_what_a_person_would_say(rgb, expected):
+    assert color_name(rgb) == expected

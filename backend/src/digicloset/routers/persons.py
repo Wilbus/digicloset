@@ -14,7 +14,7 @@ from ..db import Database, utcnow
 from ..deps import get_db, get_settings, get_storage
 from ..imaging.ingest import load_normalised, sniff
 from ..models import PersonOut, PersonUpdate
-from ..routers.items import _stream_to_disk
+from ..routers.items import MEDIA_TYPES, _stream_to_disk
 from ..storage import Storage, is_valid_id, new_id
 
 router = APIRouter(prefix="/api/persons", tags=["persons"])
@@ -141,7 +141,11 @@ def get_person_image(
     path = storage.abs_path(row["image_path"])
     if not path.is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "image file is missing")
-    return FileResponse(path, headers={"Cache-Control": "private, max-age=86400"})
+    return FileResponse(
+        path,
+        media_type=MEDIA_TYPES.get(path.suffix.lower()),
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 @router.delete("/{person_id}", status_code=status.HTTP_204_NO_CONTENT)
