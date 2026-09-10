@@ -24,17 +24,26 @@ export default function AddPhotosButton({ onFiles }: { onFiles: (files: File[]) 
         Choose photos
       </button>
 
+      {/* Positioned off-screen rather than hidden: iOS Safari can ignore a
+          programmatic .click() on a display:none input. */}
       {/* capture= opens the camera directly rather than the file browser. */}
       <input
         ref={cameraRef}
+        className="offscreen-input"
         type="file"
         accept="image/*"
         capture="environment"
         onChange={handle}
-        hidden
       />
       {/* multiple= is how a whole batch comes off the camera roll at once. */}
-      <input ref={albumRef} type="file" accept="image/*" multiple onChange={handle} hidden />
+      <input
+        ref={albumRef}
+        className="offscreen-input"
+        type="file"
+        accept="image/*"
+        multiple
+        onChange={handle}
+      />
     </div>
   )
 }

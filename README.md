@@ -156,10 +156,15 @@ If you have no shell on the box, set `ADMIN_TOKEN` and use
 ```bash
 make install     # create ./.venv (repo root, not backend/) and sync deps
 make test        # pytest, no ML model needed -- a fake provider stands in
+make e2e         # Playwright browser tests against a running container
 make lint        # ruff
 make up / down   # docker compose
 make run         # run the API locally against ./data
 ```
+
+`make e2e` deliberately runs phone-shaped and in a non-secure context, because
+that is the real deployment: served over plain HTTP on a LAN address, where
+some web APIs available on `localhost` simply do not exist.
 
 Inside the container:
 

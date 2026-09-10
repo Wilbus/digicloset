@@ -5,7 +5,7 @@
 # `uv run` reads this variable itself -- no `source .venv/bin/activate` needed.
 export UV_PROJECT_ENVIRONMENT = ../.venv
 
-.PHONY: install test test-watch lint fmt run build up down clean
+.PHONY: install test test-watch e2e lint fmt run build up down clean
 
 install:  ## create ./.venv and sync dev dependencies from uv.lock
 	cd backend && uv sync --extra dev --extra cv
@@ -15,6 +15,12 @@ test:  ## run the test suite in ./.venv
 
 test-watch:
 	cd backend && uv run pytest -x --ff -q
+
+e2e:  ## browser tests against a running container (make up first)
+	@docker run --rm --network host -v "$(PWD)/e2e:/e2e" -w /e2e \
+	  --user "$$(id -u):$$(id -g)" -e HOME=/tmp \
+	  mcr.microsoft.com/playwright:v1.49.0-noble \
+	  sh -c 'npm i --no-audit --no-fund >/dev/null 2>&1 && npx playwright test'
 
 lint:
 	cd backend && uv run ruff check . && uv run ruff format --check .

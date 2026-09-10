@@ -13,6 +13,27 @@ import type { Item } from './types'
 const CONCURRENCY = 3
 const MAX_ATTEMPTS = 3
 
+/**
+ * A v4 UUID that works outside a secure context.
+ *
+ * `crypto.randomUUID()` is only defined on HTTPS/localhost, and the expected
+ * deployment here is a phone hitting the host's LAN address over plain HTTP --
+ * where it is `undefined` and throws. `crypto.getRandomValues()` has no such
+ * restriction, so it does the work whenever it exists.
+ */
+function uuid4(): string {
+  const bytes = new Uint8Array(16)
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < 16; i += 1) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40 // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80 // variant 1
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
 export type UploadState = 'queued' | 'uploading' | 'done' | 'error'
 
 export interface Upload {
@@ -52,7 +73,7 @@ export class UploadQueue {
 
   add(files: File[]): Upload[] {
     const added = files.map((file) => ({
-      key: crypto.randomUUID(),
+      key: uuid4(),
       file,
       previewUrl: URL.createObjectURL(file),
       state: 'queued' as UploadState,

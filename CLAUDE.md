@@ -21,6 +21,28 @@ Frontend typecheck (local node is too old, so use the build image):
 docker run --rm -v "$(pwd)/frontend:/app" -w /app node:20-alpine npx tsc -b
 ```
 
+`make e2e` runs Playwright against a running container (`make up` first).
+
+## The browser runs in a NON-SECURE context
+
+The app is served over plain HTTP on a LAN address -- that is the documented
+deployment, because the client is a phone. A set of web APIs exist on
+`localhost` but are `undefined` there, so anything that works in local testing
+can still be dead on the actual target:
+
+- `crypto.randomUUID()` -- absent. Use the `uuid4()` helper in `uploadQueue.ts`,
+  which falls back to `crypto.getRandomValues()` (that one is *not* gated).
+- `crypto.subtle`, service workers, geolocation, clipboard -- all gated too.
+
+This already cost one silent failure: `randomUUID` threw inside the file-picker
+handler before `navigate()` ran, so "choose photos" did nothing at all, with no
+error. The e2e suite deletes `Crypto.prototype.randomUUID` to reproduce that
+context -- note it is on the prototype, so deleting it off `window.crypto` is a
+no-op that would make the test pass against the bug.
+
+Handlers behind a primary action should surface their errors rather than
+letting a throw look like a dead button.
+
 ## Invariants
 
 Three rules the code depends on. Breaking any of them fails quietly, months
@@ -72,3 +94,11 @@ written into the bind-mounted `./data` belong to the host user. Consequences:
 - `./data` must exist and be owned by the host user before compose starts, or
   Docker creates it as root. `make up` does this; a bare `docker compose up`
   does not.
+
+Docker here is the snap build, which cannot bind-mount paths outside `$HOME`.
+Mount from inside the repo, not `/tmp` -- a mount it cannot satisfy attaches
+an empty directory instead of failing.
+
+`docker compose up -d --build` prints the container lines even when the image
+build failed, leaving the previous image running. Check for `ERROR` in the
+build output, not just the last line.

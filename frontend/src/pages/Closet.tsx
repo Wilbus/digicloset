@@ -14,6 +14,7 @@ export default function Closet() {
   const [drafts, setDrafts] = useState(0)
   const [tab, setTab] = useState<Category | 'all'>('all')
   const [loading, setLoading] = useState(true)
+  const [pickError, setPickError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     const [filed, all] = await Promise.all([
@@ -37,8 +38,14 @@ export default function Closet() {
   }, [items, refresh])
 
   function addFiles(files: File[]) {
-    uploadQueue.add(files)
-    navigate('/triage')
+    try {
+      uploadQueue.add(files)
+      navigate('/triage')
+    } catch (err) {
+      // Never fail silently here: this is the app's primary action, and a
+      // throw before navigate() looks exactly like the button not working.
+      setPickError(err instanceof Error ? err.message : 'Could not open those photos')
+    }
   }
 
   return (
@@ -49,6 +56,8 @@ export default function Closet() {
       </div>
 
       <AddPhotosButton onFiles={addFiles} />
+
+      {pickError && <div className="error">{pickError}</div>}
 
       {drafts > 0 && (
         <div className="banner">

@@ -309,6 +309,20 @@ input:focus, textarea:focus, select:focus {
 }
 @keyframes spin { to { transform: rotate(360deg); } }
 
+/* Off-screen rather than display:none, so a programmatic .click() still opens
+   the picker on iOS Safari. */
+.offscreen-input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+  left: -9999px;
+}
+
 .sr-only {
   position: absolute; width: 1px; height: 1px;
   padding: 0; margin: -1px; overflow: hidden;
