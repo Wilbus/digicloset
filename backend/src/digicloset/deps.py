@@ -7,6 +7,7 @@ from fastapi import Request
 from .config import Settings
 from .db import Database
 from .imaging.bg_removal import ProviderChain
+from .imaging.tryon import TryOnChain
 from .storage import Storage
 from .worker import Worker
 
@@ -35,3 +36,13 @@ def get_chain(request: Request) -> ProviderChain:
 
 def get_worker(request: Request) -> Worker:
     return request.app.state.worker
+
+
+def get_tryon_chain(request: Request) -> TryOnChain:
+    return request.app.state.tryon_chain
+
+
+def get_tryon_worker(request: Request) -> Worker:
+    """A pool of its own: a try-on is a minute of network wait, and queueing it
+    behind background removal (or vice versa) would stall the other."""
+    return request.app.state.tryon_worker

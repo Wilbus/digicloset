@@ -124,27 +124,134 @@ token `__DIGICLOSET_INPUT__` where the input image filename belongs.
 
 ## Previewing outfits
 
-**Flat lay** stacks the slots head to toe on white. **On me** composites the
-garments onto a photo of you.
+The builder stacks the slots head to toe on white, and each item has a
+size/position nudge for when a particular garment sits wrong. Previews are
+rendered server-side so the layout the client shows and the layout the server
+saves cannot drift apart.
 
-The on-body path is deterministic compositing, not a generative model: you mark
-a handful of body points once per photo (top of head, shoulders, waist, hips,
-ankles) and garments are fitted to them. It needs no GPU and works immediately.
-Fit multipliers are calibrated for flat-laid garment photos — a tee with its
-sleeves spread is about twice your shoulder width — and each item has a
-size/position nudge for when a particular garment sits wrong.
+Trying an outfit on a photo of yourself is a generative try-on — see below.
 
-A generative try-on (IDM-VTON on a ComfyUI box, say) can be added as a
-`TryOnProvider` alongside the built-in one; the interface is in
-[`imaging/tryon.py`](backend/src/digicloset/imaging/tryon.py).
+---
+
+## Trying outfits on
+
+Upload a photo of yourself under **Me**; that is the whole setup. Open a saved
+outfit and press **On me**, and the app generates you wearing it. The result is
+cached against the outfit, so the wait happens once and reopening is instant; it
+re-renders only when the outfit's contents actually change, not when you rename
+it or nudge a garment.
+
+Earlier versions asked you to tap ten body points onto every photo so a
+compositor could scale flat cutouts into them. That is gone. A generative model
+does its own human parsing, and where the body is — the one thing the anchors
+were really telling us — is now measured automatically at upload by the
+background-removal model that is already in the image.
+
+### Providers
+
+Every tier is a network call, so **out of the box none is configured** and the
+feature says so rather than half-working: `On me` is disabled, `/api/health`
+reports `tryon_providers: []`, and the startup log carries an error naming the
+keys that would enable it.
+
+| key | what it is | what leaves your network |
+|---|---|---|
+| `fashn` | fashn.ai's try-on API | your photo and garments, to a third party |
+| `chatgpt` | OpenAI image editing, reusing `OPENAI_API_KEY` | the same, to OpenAI |
+| `comfyui:<name>` | one entry per workflow on your own ComfyUI box | photo and garments to that host |
+
+`TRYON_PROVIDER_PRIORITY` orders them and the first available one that succeeds
+wins, exactly like `BG_PROVIDER_PRIORITY`.
+
+**`fashn` defaults to `tryon-max`** because it is the only FASHN model that
+covers this closet's whole category set — `tryon-v1.6` does tops, bottoms and
+one-pieces, so a hat or a pair of shoes has nowhere to go. If you switch models,
+the chain knows what the model can wear and skips the rest rather than producing
+nonsense.
+
+**`chatgpt` sends `input_fidelity=high`**, which exists to hold faces and logos
+through an edit — the thing that otherwise goes wrong.
+
+### ComfyUI workflows
+
+ComfyUI has no "run workflow X" call: `/prompt` wants the whole graph in the
+request. The workflows it stores are in *UI* format, which `/prompt` rejects
+(`Node ID '#N' has no class_type`), and there is no converter in core ComfyUI.
+So the graphs live here instead:
+
+1. Export from ComfyUI with **Save (API Format)**, not the plain Save.
+2. Drop the file in `data/workflows/tryon/`. Its filename becomes the provider
+   key: `idm-vton.json` → `comfyui:idm-vton`.
+3. Wire `__DIGICLOSET_PERSON__` and `__DIGICLOSET_GARMENT__` into its two image
+   loader nodes. `__DIGICLOSET_PROMPT__` and `__DIGICLOSET_SEED__` are optional.
+4. Set `COMFYUI_URL`.
+
+Each file is its own entry in the chain, so several can be ordered and fall
+through to one another, and `?provider=comfyui:catvton` forces one. The default
+priority ends in `comfyui:*`, which expands to every workflow found, so adding
+one needs no config change.
+
+A workflow that is missing the two required tokens — which is what a UI-format
+export looks like — is reported unavailable **at startup, by name**, rather than
+failing with a 400 on every render.
+
+> ComfyUI ships with no authentication of any kind. Anything that can reach that
+> host can queue work on it and read its outputs, and it will be receiving
+> photographs of you.
+
+### Two ways to wear it
+
+`TRYON_STRATEGY=sheet` (the default) composes the whole outfit onto one flat-lay
+sheet and does a single pass, so your face is re-rendered once.
+`TRYON_STRATEGY=layered` runs one pass per garment, innermost first — better
+per-garment detail, but every pass re-renders you and it costs four times as
+much. Both results are cached separately, so you can generate one of each and
+compare on your own photos.
+
+Same seed plus same outfit gives the same picture, which is what makes that
+comparison meaningful. **Try again** increments the seed and keeps both.
+
+### The background is not the model's business
+
+A try-on changes the clothes and nothing else, and that is enforced here rather
+than asked of the model — no provider's mask parameter is trustworthy for it
+(OpenAI documents theirs as followed loosely, and a ComfyUI graph does whatever
+it was wired to do). Two layers:
+
+- Only a crop around your body is ever sent, and it is pasted back into the
+  original frame, so every pixel outside it is the original photograph's.
+- Inside the crop the result is composited through your own silhouette, dilated
+  a little so a coat may legitimately be wider than the tee it replaced.
+
+If you tick **Remove the background** when uploading a photo, the person is put
+on plain white instead, and the try-on keeps that.
+
+The trade-off worth knowing: a garment dramatically wider than your silhouette
+can clip at the dilation boundary (`TRYON_MASK_DILATE`), and a provider that
+moves your pose would ghost, since the silhouette describes where you were.
+
+### What cannot be promised
+
+Whether it looks like *your* shirt is not something software can score, and no
+metric worth the code would tell you. What the app does instead is make results
+**reproducible and comparable**: provider, strategy, seed and prompt are recorded
+with every render, so a good one can be reproduced and two settings can be put
+side by side. Then you look.
 
 ---
 
 ## Migrating to another host
 
 This is a first-class feature, not an afterthought. Every piece of mutable
-state — photos, database, backups — lives under `./data`, and every path stored
-in the database is relative to it, so the tree is location-independent.
+state — photos, database, backups, ComfyUI workflows — lives under `./data`, and
+every path stored in the database is relative to it, so the tree is
+location-independent.
+
+Schema upgrades happen on boot: the app applies any migration newer than the
+database's recorded version, in order, before serving. Data is preserved in
+place, and re-running is a no-op. It is forward-only, though — an older image
+will not start against an upgraded database — so **take a backup before
+upgrading**, with `digicloset backup` or the archive method below.
 
 **The simple way**, when you can stop the app:
 
@@ -350,8 +457,10 @@ backend/src/digicloset/
     bg_removal.py  provider contract + fallback chain
     ingest.py      HEIC, EXIF, thumbnails, dominant colour
     pipeline.py    the per-item processing job
+    person.py      segmenting a photo of the wearer (body box + mask)
     compose.py     flat-lay layout (also served at /api/layout-rules)
-    tryon.py       anchor-based on-body compositing
+    tryon.py       try-on provider contract + fallback chain
+  tryon_service.py signature, strategies, and the background composite
 backend/tests/     pytest; conftest.py holds the fake provider and fixtures
 frontend/src/      React + Vite, mobile-first
   **/__tests__/    vitest, colocated with what they cover
@@ -376,9 +485,10 @@ Two conventions worth knowing before changing anything:
   more.
 - No service worker. The app is installable to the home screen and runs
   fullscreen, but does not work offline.
-- Body anchors are placed by hand. Pose estimation would prefill them, at the
-  cost of a large dependency, for a job that takes about fifteen seconds once
-  per photo.
+- Virtual try-on needs an API key or a ComfyUI box; there is no local model, so
+  a default install has the feature switched off and says so.
+- A try-on is rendered at `MAX_IMAGE_DIM` (2048 by default), not at your photo's
+  full resolution. Every provider downscales anyway, and the cap bounds memory.
 - Uploads are unlimited by default (`MAX_UPLOAD_MB=0`) so originals stay
   pristine. If you put a reverse proxy in front, raise its body-size limit too,
   or it will reject phone photos before they reach the app.

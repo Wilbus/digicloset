@@ -29,7 +29,6 @@ PROTECTED = [
     ("delete", "/api/outfits/some-id"),
     ("get", "/api/outfits/some-id/render/full"),
     ("post", "/api/preview/flatlay"),
-    ("post", "/api/preview/person"),
     ("get", "/api/auth/me"),
 ]
 

@@ -67,7 +67,9 @@ def test_manifest_records_what_is_inside(auth_client, drain, settings):
     archive = backup_mod.create(auth_client.app_state.db, Storage(settings.data_dir))
     manifest = backup_mod.read_manifest(archive)
 
-    assert manifest["schema_version"] == 1
+    # The live version, not a literal: what matters is that the manifest carries
+    # whatever the database is at, so a restore onto older code is refused.
+    assert manifest["schema_version"] == auth_client.app_state.db.schema_version
     assert manifest["counts"] == {"users": 1, "items": 3, "outfits": 0, "person_photos": 0}
     # A checksum per stored file, so a truncated transfer is detectable.
     assert len(manifest["files"]) == 12
@@ -192,3 +194,36 @@ def test_admin_download_rejects_odd_names(client, settings, name):
     client.app.state.settings = settings
     resp = client.get(f"/api/admin/backup/{name}", headers={"X-Admin-Token": "s3cret"})
     assert resp.status_code == 404
+
+
+def test_workflows_survive_a_round_trip(auth_client, drain, settings):
+    """ComfyUI graphs are hand-exported and referenced by no row at all.
+
+    Nothing else in the tree is like that, so nothing else would have caught a
+    backup that quietly left them behind.
+    """
+    seed(auth_client, drain, count=1)
+    storage = Storage(settings.data_dir)
+    workflow = storage.root / "workflows" / "tryon" / "idm.json"
+    workflow.parent.mkdir(parents=True, exist_ok=True)
+    workflow.write_text('{"1": {"class_type": "LoadImage"}}')
+
+    archive = backup_mod.create(auth_client.app_state.db, storage)
+    assert "workflows/tryon/idm.json" in backup_mod.read_manifest(archive)["files"]
+
+    shutil.rmtree(storage.root / "workflows")
+    backup_mod.restore(archive, storage, force=True)
+
+    assert workflow.is_file()
+    assert workflow.read_text() == '{"1": {"class_type": "LoadImage"}}'
+
+
+def test_a_workflow_is_not_reported_as_an_orphan(auth_client, drain, settings):
+    seed(auth_client, drain, count=1)
+    storage = Storage(settings.data_dir)
+    (storage.root / "workflows" / "tryon").mkdir(parents=True, exist_ok=True)
+    (storage.root / "workflows" / "tryon" / "idm.json").write_text("{}")
+
+    report = backup_mod.verify(auth_client.app_state.db, storage)
+
+    assert report.ok, f"missing={report.missing} orphans={report.orphans}"

@@ -1,4 +1,4 @@
-"""Outfit layout: flat-lay geometry, on-body fitting, and saved outfits."""
+"""Outfit layout: flat-lay geometry, saved outfits, and their cached renders."""
 
 from __future__ import annotations
 
@@ -11,27 +11,10 @@ from PIL import Image
 from conftest import make_photo
 from digicloset.imaging.compose import BANDS, CANVAS, fit_into, plan
 from digicloset.imaging.ingest import THUMB_SIZE
-from digicloset.imaging.tryon import (
-    DEFAULT_TRYON,
-    MissingAnchors,
-    resolve_points,
-    target_box,
-)
 from digicloset.models import Category
 from digicloset.rendering import render_names
 from digicloset.storage import Storage
 from helpers import ready_item
-
-ANCHORS = {
-    "head_top": {"x": 0.50, "y": 0.05},
-    "shoulder_l": {"x": 0.36, "y": 0.18},
-    "shoulder_r": {"x": 0.64, "y": 0.18},
-    "chest": {"x": 0.50, "y": 0.28},
-    "waist": {"x": 0.50, "y": 0.45},
-    "hips": {"x": 0.50, "y": 0.54},
-    "ankle_l": {"x": 0.45, "y": 0.95},
-    "ankle_r": {"x": 0.55, "y": 0.95},
-}
 
 
 def garment(size=(300, 400)) -> Image.Image:
@@ -78,45 +61,6 @@ def test_overrides_move_and_scale_a_garment():
 # --- on-body fitting -------------------------------------------------------
 
 
-def test_anchor_points_resolve_to_body_measurements():
-    pts = resolve_points(ANCHORS, (600, 1000))
-    assert pts["span"] == pytest.approx(168.0)
-    assert pts["mid_x"] == pytest.approx(300.0)
-    assert pts["body_h"] == pytest.approx(900.0)
-
-
-def test_missing_anchors_are_reported_not_guessed():
-    with pytest.raises(MissingAnchors, match="waist"):
-        resolve_points({k: v for k, v in ANCHORS.items() if k != "waist"}, (600, 1000))
-
-
-def test_garments_are_placed_on_the_right_part_of_the_body():
-    size = (600, 1000)
-    pts = resolve_points(ANCHORS, size)
-    top = target_box(Category.TOP, pts, size)
-    bottom = target_box(Category.BOTTOM, pts, size)
-    shoes = target_box(Category.SHOES, pts, size)
-    hat = target_box(Category.HAT, pts, size)
-
-    # A top starts at the shoulders and ends around the hips.
-    assert top[1] < pts["shoulder"] and top[3] >= pts["hips"]
-    # Bottoms start at the waist and run toward the ankles.
-    assert bottom[1] <= pts["waist"] + 1 and bottom[3] >= pts["ankle"]
-    # Shoes sit at the ankle, hat above the crown.
-    assert shoes[1] <= pts["ankle"] + 1
-    assert hat[3] <= pts["head_top"] + pts["body_h"] * 0.05
-    # Everything is centred on the body.
-    for box in (top, bottom, shoes, hat):
-        assert abs((box[0] + box[2]) / 2 - pts["mid_x"]) <= 1
-
-
-def test_tryon_render_returns_a_photo_sized_image():
-    person = Image.new("RGB", (600, 1000), (200, 200, 200))
-    out = DEFAULT_TRYON.render(person, [(Category.TOP, garment(), None)], ANCHORS)
-    assert out.size == (600, 1000)
-    assert out.mode == "RGB"
-
-
 # --- API -------------------------------------------------------------------
 
 
@@ -146,30 +90,6 @@ def test_preview_refuses_another_users_item(auth_client, drain, client):
     assert client.post("/api/preview/flatlay", json={"item_ids": [mine]}).status_code == 404
 
 
-def test_preview_on_person_requires_anchors(auth_client, drain, settings):
-    item_id = ready_item(auth_client, drain, "top")
-    person = auth_client.post(
-        "/api/persons", files={"file": ("me.jpg", make_photo(size=(600, 1000)), "image/jpeg")}
-    ).json()
-
-    unmarked = auth_client.post(
-        "/api/preview/person", json={"item_ids": [item_id], "person_id": person["id"]}
-    )
-    assert unmarked.status_code == 409
-    assert "anchors" in unmarked.json()["detail"]
-
-    auth_client.patch(f"/api/persons/{person['id']}", json={"anchors": ANCHORS})
-    marked = auth_client.post(
-        "/api/preview/person", json={"item_ids": [item_id], "person_id": person["id"]}
-    )
-    assert marked.status_code == 200
-    rendered = Image.open(io.BytesIO(marked.content))
-    # Rendered at the working-copy size (long edge capped by MAX_IMAGE_DIM to
-    # bound memory), with the photo's aspect ratio preserved.
-    assert max(rendered.size) == settings.max_image_dim
-    assert rendered.width / rendered.height == pytest.approx(600 / 1000, abs=0.01)
-
-
 def test_first_person_photo_becomes_the_default(auth_client):
     first = auth_client.post(
         "/api/persons", files={"file": ("a.jpg", make_photo(), "image/jpeg")}
@@ -184,16 +104,6 @@ def test_first_person_photo_becomes_the_default(auth_client):
     people = {p["id"]: p["is_default"] for p in auth_client.get("/api/persons").json()}
     assert people[second["id"]] is True
     assert people[first["id"]] is False
-
-
-def test_unknown_anchor_names_are_rejected(auth_client):
-    person = auth_client.post(
-        "/api/persons", files={"file": ("me.jpg", make_photo(), "image/jpeg")}
-    ).json()
-    resp = auth_client.patch(
-        f"/api/persons/{person['id']}", json={"anchors": {"elbow": {"x": 0.5, "y": 0.5}}}
-    )
-    assert resp.status_code == 422
 
 
 # --- saved outfits ---------------------------------------------------------
@@ -337,22 +247,6 @@ def test_render_reports_an_item_without_a_cutout(auth_client, drain):
     resp = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
     assert resp.status_code == 409
     assert "cutout" in resp.json()["detail"]
-
-
-def test_render_on_person_requires_anchors(auth_client, drain, settings):
-    person = auth_client.post(
-        "/api/persons", files={"file": ("me.jpg", make_photo(size=(600, 1000)), "image/jpeg")}
-    ).json()
-    outfit = make_outfit(auth_client, drain, categories=("top",), person_photo_id=person["id"])
-
-    unmarked = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
-    assert unmarked.status_code == 409
-    assert "anchors" in unmarked.json()["detail"]
-
-    auth_client.patch(f"/api/persons/{person['id']}", json={"anchors": ANCHORS})
-    marked = auth_client.get(f"/api/outfits/{outfit['id']}/render/full")
-    assert marked.status_code == 200
-    assert max(Image.open(io.BytesIO(marked.content)).size) == settings.max_image_dim
 
 
 def test_empty_outfit_still_renders(auth_client):

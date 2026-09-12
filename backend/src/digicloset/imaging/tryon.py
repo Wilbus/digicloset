@@ -1,240 +1,214 @@
-"""Previewing an outfit on a photo of the wearer.
+"""Generative virtual try-on: the provider contract and the fallback chain.
 
-The shipped implementation is deterministic anchor-based compositing: the user
-marks a handful of body points once per photo, and garments are fitted to those
-points. It runs on CPU, needs no model, and works the moment a photo is
-uploaded.
+Deliberately shaped like ``bg_removal.py`` -- same explicit provider dict, same
+``names()``/``get()``/``resolve()``, and the same trap: the chain returns the
+registry KEY, not the provider's own ``name``, because the key is what
+TRYON_PROVIDER_PRIORITY lists and what a forced ``?provider=`` accepts.
 
-TryOnProvider exists so a diffusion-based try-on (IDM-VTON on a ComfyUI
-instance, say) can be dropped in later as a new file plus one env var, rather
-than a rewrite.
+Not generalised into one chain class shared with background removal, though.
+The call shapes differ, and so do the policies: falling from bria to u2net costs
+nine seconds, while falling from a hosted API to a local GPU box costs minutes
+and may cost money. Two readable chains beat one clever one.
 """
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from PIL import Image
 
-from ..models import Category
-from .compose import Placement
+from ..models import CATEGORY_ORDER, Category, Strategy
 
-# Anchors are stored normalised 0..1 against the photo, so re-encoding or
-# resizing it never invalidates them.
-Anchors = dict[str, dict[str, float]]
+log = logging.getLogger(__name__)
+
+
+class TryOnError(RuntimeError):
+    """No provider was able to produce a try-on."""
+
+
+# What the user is told when there is nothing configured at all. Both the empty
+# chain and the everything-failed case land here, because from the outside they
+# are the same thing: the feature does not work yet.
+UNAVAILABLE = "Virtual try-on isn't set up yet."
 
 
 @dataclass(frozen=True)
-class FitRule:
-    """How a slot maps onto the body.
+class Garment:
+    """One piece of an outfit, as a provider needs to see it."""
 
-    ``width_span`` is a multiple of the wearer's shoulder span -- the most
-    reliable scale reference on a clothed body, since waist and hip widths vary
-    with whatever is already being worn.
+    category: Category
+    name: str
+    # Transparent cutout; `white` is the same thing flattened, which is what a
+    # model trained on flat-lay product photos actually expects.
+    cutout: Image.Image
+    white: Image.Image | None = None
 
-    Note these multipliers describe the *whole cutout*, not the torso of the
-    garment. A flat-laid tee has its sleeves spread, so its total width is
-    roughly twice the wearer's shoulder-to-shoulder distance; a multiplier
-    tuned to the body rather than the photograph makes every garment look two
-    sizes too small.
 
-    ``scale_by`` picks which dimension is authoritative. For a top that is
-    width (the shoulders set it, and length is whatever the garment is); for
-    trousers it is height, because a leg that stops at mid-calf reads as wrong
-    far more loudly than one that is slightly too wide.
+@dataclass(frozen=True)
+class TryOnRequest:
+    """Everything a provider might need, so none of them need the database.
+
+    A provider ignores the fields it does not understand -- explicitly, in its
+    own code, rather than by being handed a bag of kwargs.
     """
 
-    width_span: float
-    top_key: str | None
-    bottom_key: str | None
-    # Nudges as fractions of total body height, applied to the target box.
-    top_offset: float = 0.0
-    bottom_offset: float = 0.0
-    anchor_to_top: bool = True
-    z: int = 10
-    scale_by: str = "width"
-    # Cap for height-scaled garments, so an unusual aspect cannot balloon.
-    max_width_span: float | None = None
+    person: Image.Image
+    garments: list[Garment]
+    prompt: str
+    strategy: Strategy = Strategy.SHEET
+    seed: int = 42
+    # The whole outfit composed onto one white canvas: what `sheet` sends.
+    sheet: Image.Image | None = None
+    # Where the body is in `person`, normalised 0..1, if segmentation found it.
+    body_box: list[float] | None = None
 
-
-FIT_RULES: dict[Category, FitRule] = {
-    Category.BOTTOM: FitRule(
-        1.55,
-        "waist",
-        "ankle",
-        -0.01,
-        0.0,
-        True,
-        z=10,
-        scale_by="height",
-        max_width_span=2.4,
-    ),
-    Category.TOP: FitRule(1.95, "shoulder", "hips", -0.05, 0.02, True, z=20),
-    Category.SHOES: FitRule(1.10, "ankle", None, -0.01, 0.0, True, z=30),
-    # Positive offset: the brim should sit ON the head, overlapping it slightly,
-    # rather than hovering above the crown.
-    Category.HAT: FitRule(0.72, "head_top", None, 0.03, 0.0, False, z=40),
-}
-
-
-class MissingAnchors(ValueError):
-    """The photo has not been marked up yet."""
-
-
-def _px(anchors: Anchors, key: str, size: tuple[int, int]) -> tuple[float, float]:
-    p = anchors[key]
-    return p["x"] * size[0], p["y"] * size[1]
-
-
-def resolve_points(anchors: Anchors, size: tuple[int, int]) -> dict[str, float]:
-    """Reduce the raw anchors to the few measurements the fit rules need."""
-    required = {"shoulder_l", "shoulder_r", "head_top", "waist", "hips"}
-    missing = required - set(anchors)
-    if missing:
-        raise MissingAnchors(f"place these anchors first: {sorted(missing)}")
-
-    lx, ly = _px(anchors, "shoulder_l", size)
-    rx, ry = _px(anchors, "shoulder_r", size)
-    head_y = _px(anchors, "head_top", size)[1]
-
-    # Ankles are optional: fall back to the bottom of the frame so a
-    # half-marked photo still renders something sensible.
-    ankles = [_px(anchors, k, size)[1] for k in ("ankle_l", "ankle_r") if k in anchors]
-    ankle_y = sum(ankles) / len(ankles) if ankles else float(size[1])
-
-    return {
-        "span": max(abs(rx - lx), size[0] * 0.05),
-        "mid_x": (lx + rx) / 2,
-        "shoulder": (ly + ry) / 2,
-        "head_top": head_y,
-        "waist": _px(anchors, "waist", size)[1],
-        "hips": _px(anchors, "hips", size)[1],
-        "ankle": ankle_y,
-        "body_h": max(ankle_y - head_y, size[1] * 0.1),
-    }
-
-
-def target_box(
-    category: Category, points: dict[str, float], size: tuple[int, int]
-) -> tuple[int, int, int, int]:
-    """The rect a garment of this slot should occupy on the body."""
-    rule = FIT_RULES[category]
-    width = points["span"] * rule.width_span
-    x0 = points["mid_x"] - width / 2
-
-    top = points[rule.top_key] + rule.top_offset * points["body_h"] if rule.top_key else 0.0
-    if rule.bottom_key:
-        bottom = points[rule.bottom_key] + rule.bottom_offset * points["body_h"]
-    elif rule.anchor_to_top:
-        # Open-ended downward (shoes): give it a slice of body height to fill.
-        bottom = top + points["body_h"] * 0.09
-    else:
-        # Open-ended upward (hat): the anchor is the BOTTOM of the box.
-        bottom, top = top, top - points["body_h"] * 0.11
-
-    return (int(x0), int(top), int(x0 + width), int(max(top + 1, bottom)))
+    def ordered(self) -> list[Garment]:
+        """Garments innermost-first, so the last pass wins where they overlap."""
+        order = {c: i for i, c in enumerate(CATEGORY_ORDER)}
+        return sorted(self.garments, key=lambda g: -order[g.category])
 
 
 class TryOnProvider(ABC):
-    name = "base"
+    name: str = "base"
+
+    # Categories this provider can actually wear. The chain skips the rest
+    # rather than failing a whole outfit over one hat.
+    supports: frozenset[Category] = frozenset(Category)
 
     @abstractmethod
-    def available(self) -> bool: ...
-
-    @abstractmethod
-    def render(
-        self,
-        person: Image.Image,
-        garments: list[tuple[Category, Image.Image, dict | None]],
-        anchors: Anchors,
-    ) -> Image.Image: ...
-
-
-class AnchorCompositeTryOn(TryOnProvider):
-    """Fit each garment to the anchor-derived box for its slot."""
-
-    name = "anchors"
-
     def available(self) -> bool:
-        return True
+        """Whether this provider is configured and its dependencies resolve."""
 
-    def plan(
-        self,
-        person: Image.Image,
-        garments: list[tuple[Category, Image.Image, dict | None]],
-        anchors: Anchors,
-    ) -> list[Placement]:
-        size = person.size
-        points = resolve_points(anchors, size)
+    @abstractmethod
+    def render(self, request: TryOnRequest) -> Image.Image:
+        """Return the person wearing the outfit, at the size of ``request.person``."""
 
-        placements: list[Placement] = []
-        for category, image, override in garments:
-            box = target_box(category, points, size)
-            rule = FIT_RULES[category]
 
-            # One dimension is authoritative and the other follows the
-            # garment's own aspect -- never a fit-inside-the-box scale, which
-            # would let the box's height shrink the width too and make every
-            # garment look two sizes too small.
-            iw, ih = image.size
-            if rule.scale_by == "height":
-                h = max(1.0, float(box[3] - box[1]))
-                w = h * iw / ih
-                if rule.max_width_span:
-                    capped = points["span"] * rule.max_width_span
-                    if w > capped:
-                        w, h = capped, capped * ih / iw
-            else:
-                w = max(1.0, float(box[2] - box[0]))
-                h = w * ih / iw
-            w, h = max(1, int(w)), max(1, int(h))
+@dataclass
+class TryOnResult:
+    image: Image.Image
+    provider: str
+    # Categories this provider could not wear, so the caller can say so.
+    skipped: list[Category] = field(default_factory=list)
 
-            # Centre on the body, not on the box: the two differ once the
-            # authoritative dimension is height.
-            x = int(points["mid_x"] - w / 2)
 
-            # Anchored to one edge of the box rather than centred: a short
-            # jacket should hang from the shoulders, not float mid-torso.
-            y = box[1] if rule.anchor_to_top else box[3] - h
+class TryOnChain:
+    """Tries providers in configured order, falling back on failure."""
 
-            if override:
-                if (scale := override.get("scale")) not in (None, 1.0):
-                    cx, cy = x + w / 2, y + h / 2
-                    w, h = max(1, int(w * scale)), max(1, int(h * scale))
-                    x, y = int(cx - w / 2), int(cy - h / 2)
-                if (ox := override.get("x")) is not None:
-                    x = int(ox * size[0] - w / 2)
-                if (oy := override.get("y")) is not None:
-                    y = int(oy * size[1] - h / 2)
+    def __init__(self, providers: dict[str, TryOnProvider], order: list[str]) -> None:
+        self.providers = providers
+        self.order = order
 
-            placements.append(
-                Placement(
-                    category=category,
-                    image=image,
-                    z=(override or {}).get("z_index") or rule.z,
-                    x=x,
-                    y=y,
-                    width=w,
-                    height=h,
-                    rotation=(override or {}).get("rotation") or 0.0,
+    def names(self) -> list[str]:
+        """Configured providers that are actually usable right now."""
+        return [n for n in self.order if n in self.providers and self.providers[n].available()]
+
+    def get(self, name: str) -> TryOnProvider | None:
+        provider = self.providers.get(name)
+        return provider if provider and provider.available() else None
+
+    def render(self, request: TryOnRequest, provider: str | None = None) -> TryOnResult:
+        """Render, returning the image and the registry KEY that produced it.
+
+        ``provider`` forces one; without it the configured chain is walked in
+        order, falling through on failure.
+        """
+        if provider:
+            if self.get(provider) is None:
+                raise TryOnError(f"try-on provider {provider!r} is not available")
+            candidates = [provider]
+        else:
+            candidates = self.names()
+
+        if not candidates:
+            raise TryOnError(UNAVAILABLE)
+
+        errors: list[str] = []
+        for name in candidates:
+            impl = self.providers[name]
+            wearable = [g for g in request.garments if g.category in impl.supports]
+            skipped = [g.category for g in request.garments if g.category not in impl.supports]
+            if not wearable:
+                errors.append(f"{name}: wears none of these categories")
+                continue
+            try:
+                image = impl.render(
+                    request if len(wearable) == len(request.garments) else _only(request, wearable)
                 )
-            )
-        return placements
+            except Exception as exc:  # noqa: BLE001 - fall through to the next provider
+                log.warning("try-on provider %s failed: %s", name, exc)
+                errors.append(f"{name}: {exc}")
+                continue
+            return TryOnResult(image=image, provider=name, skipped=skipped)
 
-    def render(
-        self,
-        person: Image.Image,
-        garments: list[tuple[Category, Image.Image, dict | None]],
-        anchors: Anchors,
-    ) -> Image.Image:
-        canvas = person.convert("RGB").copy()
-        for p in sorted(self.plan(person, garments, anchors), key=lambda p: p.z):
-            layer = p.image.convert("RGBA").resize((p.width, p.height), Image.LANCZOS)
-            if p.rotation:
-                layer = layer.rotate(p.rotation, expand=True, resample=Image.BICUBIC)
-            canvas.paste(layer, (p.x, p.y), layer)
-        return canvas
+        raise TryOnError("; ".join(errors) or UNAVAILABLE)
 
 
-DEFAULT_TRYON = AnchorCompositeTryOn()
+def _only(request: TryOnRequest, garments: list[Garment]) -> TryOnRequest:
+    """The same request with an unsupported category dropped.
+
+    The sheet is discarded with it: it was composed from the full outfit and
+    would still show the garment this provider cannot wear.
+    """
+    return TryOnRequest(
+        person=request.person,
+        garments=garments,
+        prompt=request.prompt,
+        strategy=request.strategy,
+        seed=request.seed,
+        sheet=None,
+        body_box=request.body_box,
+    )
+
+
+# In the priority list, stands for every workflow found on disk, in filename
+# order -- so dropping a workflow in does not also mean editing .env.
+COMFYUI_WILDCARD = "comfyui:*"
+
+
+def build_tryon_chain(settings) -> TryOnChain:
+    """Assemble the provider dict from settings.
+
+    Imports live in here, not at module scope: a provider whose dependency is
+    missing must never stop the container booting and serving the closet.
+    """
+    from .providers.comfyui_tryon import discover
+    from .providers.fashn_tryon import FashnTryOnProvider
+    from .providers.openai_tryon import OpenAITryOnProvider
+
+    workflows = discover(settings.comfyui_url, settings.tryon_workflow_dir)
+
+    providers: dict[str, TryOnProvider] = {
+        "fashn": FashnTryOnProvider(
+            api_key=settings.fashn_api_key,
+            model=settings.fashn_model,
+            mode=settings.fashn_mode,
+            resolution=settings.fashn_resolution,
+        ),
+        "chatgpt": OpenAITryOnProvider(
+            api_key=settings.openai_api_key,
+            model=settings.openai_tryon_model,
+            input_fidelity=settings.openai_input_fidelity,
+        ),
+    }
+    providers.update(workflows)
+
+    return TryOnChain(providers, expand_order(settings.tryon_order, sorted(workflows)))
+
+
+def expand_order(order: list[str], workflow_keys: list[str]) -> list[str]:
+    """Replace the comfyui:* wildcard with the workflows actually on disk.
+
+    Workflows named explicitly keep the position they were given and are not
+    repeated by the wildcard, so an explicit list still controls the order.
+    """
+    named = {k for k in order if k.startswith("comfyui:") and k != COMFYUI_WILDCARD}
+    expanded: list[str] = []
+    for entry in order:
+        if entry == COMFYUI_WILDCARD:
+            expanded.extend(k for k in workflow_keys if k not in named)
+        else:
+            expanded.append(entry)
+    return expanded

@@ -8,7 +8,7 @@ Cache names are content-addressed -- ``render-<signature>.webp``, where the
 signature covers every input the picture is made from. A stale render is
 therefore unreachable rather than merely unlikely: change a garment and the name
 you look for changes with it, so the old file is never served and no invalidation
-hook has to fire from the routes that edit items, anchors or outfits.
+hook has to fire from the routes that edit items or outfits.
 """
 
 from __future__ import annotations
@@ -23,11 +23,9 @@ from PIL import Image
 
 from . import __version__
 from .auth import User
-from .config import Settings
 from .db import Database
 from .imaging import compose
-from .imaging.ingest import THUMB_SIZE, load_normalised, make_thumbnail
-from .imaging.tryon import DEFAULT_TRYON, MissingAnchors
+from .imaging.ingest import THUMB_SIZE, make_thumbnail
 from .models import Category, OutfitOut
 from .storage import Storage
 
@@ -84,36 +82,17 @@ def as_png(img: Image.Image) -> Response:
 def render_outfit(
     db: Database,
     storage: Storage,
-    settings: Settings,
     user: User,
     *,
     item_ids: list[str],
     overrides: dict[str, dict],
-    person_id: str | None,
 ) -> Image.Image:
-    """Paint an outfit: flat-lay on white, or composited onto a photo."""
-    if not person_id:
-        return compose.render(load_garments(db, storage, user, item_ids, overrides))
+    """Paint an outfit as a flat lay on white.
 
-    row = db.one(
-        "SELECT * FROM person_photos WHERE id = ? AND user_id = ?",
-        (person_id, user.id),
-    )
-    if row is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "no such photo")
-    if not row["anchors_json"]:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "place the body anchors on this photo first",
-        )
-
-    person = load_normalised(storage.abs_path(row["image_path"]), settings.max_image_dim)
-    garments = load_garments(db, storage, user, item_ids, overrides)
-
-    try:
-        return DEFAULT_TRYON.render(person, garments, json.loads(row["anchors_json"]))
-    except MissingAnchors as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    On-body rendering is not here: it is a generative try-on, which is slow
+    enough to need a job rather than a request. See ``routers/tryon.py``.
+    """
+    return compose.render(load_garments(db, storage, user, item_ids, overrides))
 
 
 # --- the cache --------------------------------------------------------------
@@ -162,15 +141,11 @@ def render_signature(db: Database, outfit: OutfitOut) -> str:
     ``_finalise`` writes ``cutout_path`` and ``updated_at`` in one statement, so
     no reprocess can slip past it -- which keeps this to a single query with no
     filesystem access, worth having on a path that runs once per card per load.
-    """
-    person = None
-    if outfit.person_photo_id:
-        row = db.one(
-            "SELECT anchors_json FROM person_photos WHERE id = ?",
-            (outfit.person_photo_id,),
-        )
-        person = row["anchors_json"] if row else None
 
+    Also NOT ``person_photo_id``: this render is a flat lay, so which photo the
+    outfit is worn against changes nothing about it. The try-on signature is a
+    separate thing and does hash it.
+    """
     rows = db.query(
         "SELECT oi.item_id, oi.z_index, oi.x, oi.y, oi.scale, oi.rotation,"
         " i.cutout_path, i.updated_at"
@@ -182,8 +157,6 @@ def render_signature(db: Database, outfit: OutfitOut) -> str:
     payload = json.dumps(
         {
             "version": __version__,
-            "person_photo_id": outfit.person_photo_id,
-            "anchors": person,
             "items": [list(row) for row in rows],
         },
         sort_keys=True,

@@ -25,6 +25,11 @@ MANIFEST_NAME = "manifest.json"
 DB_NAME = "digicloset.db"
 USERS_DIR = "users"
 
+# Hand-exported ComfyUI graphs. Not referenced by any row, but authored by the
+# user and tedious to reproduce -- a restore that silently dropped them would be
+# discovered the next time a try-on was attempted, which is far too late.
+WORKFLOWS_DIR = "workflows"
+
 
 @dataclass
 class VerifyReport:
@@ -61,11 +66,13 @@ def create(db: Database, storage: Storage, out_dir: Path | None = None) -> Path:
         db.backup_to(snapshot)
 
         users = storage.root / USERS_DIR
+        workflows = storage.root / WORKFLOWS_DIR
         checksums: dict[str, str] = {}
-        if users.is_dir():
-            for path in sorted(users.rglob("*")):
-                if path.is_file():
-                    checksums[storage.rel_path(path)] = sha256_file(path)
+        for tree in (users, workflows):
+            if tree.is_dir():
+                for path in sorted(tree.rglob("*")):
+                    if path.is_file():
+                        checksums[storage.rel_path(path)] = sha256_file(path)
 
         manifest = {
             "schema_version": db.schema_version,
@@ -85,6 +92,8 @@ def create(db: Database, storage: Storage, out_dir: Path | None = None) -> Path:
             tar.add(snapshot, arcname=DB_NAME)
             if users.is_dir():
                 tar.add(users, arcname=USERS_DIR)
+            if workflows.is_dir():
+                tar.add(workflows, arcname=WORKFLOWS_DIR)
 
     return archive
 
@@ -125,11 +134,12 @@ def restore(archive: Path, storage: Storage, force: bool = False) -> dict:
 
         # Files first, then the database: if the transfer dies midway, the DB
         # is what is missing, and a DB-less tree is obviously incomplete.
-        if (staging / USERS_DIR).is_dir():
-            target = storage.root / USERS_DIR
-            if target.exists():
-                shutil.rmtree(target)
-            shutil.move(str(staging / USERS_DIR), str(target))
+        for name in (USERS_DIR, WORKFLOWS_DIR):
+            if (staging / name).is_dir():
+                target = storage.root / name
+                if target.exists():
+                    shutil.rmtree(target)
+                shutil.move(str(staging / name), str(target))
 
         for suffix in ("", "-wal", "-shm"):
             (storage.root / f"{DB_NAME}{suffix}").unlink(missing_ok=True)

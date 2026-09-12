@@ -7,7 +7,6 @@ import {
   type Category,
   type Item,
   type OutfitItem,
-  type Person,
 } from '../api/types'
 
 type Chosen = Partial<Record<Category, string>>
@@ -19,11 +18,8 @@ export default function Builder() {
   const editId = params.get('outfit')
 
   const [items, setItems] = useState<Item[]>([])
-  const [people, setPeople] = useState<Person[]>([])
   const [chosen, setChosen] = useState<Chosen>({})
   const [overrides, setOverrides] = useState<Record<string, Override>>({})
-  const [mode, setMode] = useState<'flatlay' | 'person'>('flatlay')
-  const [personId, setPersonId] = useState<string | null>(null)
   const [preview, setPreview] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -39,25 +35,18 @@ export default function Builder() {
   useEffect(() => {
     let cancelled = false
     void (async () => {
-      // One await for all three: an outfit stores its transforms per item id
-      // while this page keys them by category, so the mapping between them only
+      // One await for both: an outfit stores its transforms per item id while
+      // this page keys them by category, so the mapping between them only
       // exists once the item list has landed too.
-      const [all, photos, outfit] = await Promise.all([
+      const [all, outfit] = await Promise.all([
         api.listItems(),
-        api.listPersons(),
         editId ? api.getOutfit(editId) : Promise.resolve(null),
       ])
       if (cancelled) return
 
       const ready = all.filter((i) => i.status === 'ready')
-      const fallbackPerson = photos.find((x) => x.is_default)?.id ?? photos[0]?.id ?? null
       setItems(ready)
-      setPeople(photos)
-
-      if (!outfit) {
-        setPersonId(fallbackPerson)
-        return
-      }
+      if (!outfit) return
 
       const nextChosen: Chosen = {}
       const nextOverrides: Record<string, Override> = {}
@@ -76,30 +65,17 @@ export default function Builder() {
       setChosen(nextChosen)
       setOverrides(nextOverrides)
 
+      // Saving is a full replace, so anything that could not be mapped back is
+      // about to be dropped for good. Say so before that happens.
       const dropped = outfit.items.length - Object.keys(nextChosen).length
-      const marked = photos.find((p) => p.id === outfit.person_photo_id && p.anchors)
-      if (marked) {
-        setMode('person')
-        setPersonId(marked.id)
-      } else {
-        // The photo picker only lists photos with anchors, so selecting an
-        // unmarked one would leave a blank select and a preview stuck at 409.
-        setPersonId(fallbackPerson)
-      }
-
-      setNotices([
-        // Saving is a full replace, so anything that could not be mapped back is
-        // about to be dropped for good. Say so before that happens.
-        ...(dropped
+      setNotices(
+        dropped
           ? [
               `${dropped} garment${dropped === 1 ? '' : 's'} in this outfit ` +
                 'no longer available, and will not be kept.',
             ]
-          : []),
-        ...(outfit.person_photo_id && !marked
-          ? ['The photo this outfit used is gone, so it opens as a flat lay.']
-          : []),
-      ])
+          : [],
+      )
     })().catch((err) => {
       if (!cancelled) {
         setLoadError(err instanceof ApiError ? err.message : 'Could not open this outfit')
@@ -127,11 +103,7 @@ export default function Builder() {
       for (const [cat, id] of Object.entries(chosen)) {
         if (id && overrides[cat as Category]) byItem[id] = overrides[cat as Category]!
       }
-      const url = await api.preview(mode, {
-        item_ids: selectedIds,
-        person_id: mode === 'person' ? (personId ?? undefined) : undefined,
-        overrides: byItem,
-      })
+      const url = await api.preview('flatlay', { item_ids: selectedIds, overrides: byItem })
       // Release the previous blob so a long session does not leak memory.
       if (lastUrl.current) URL.revokeObjectURL(lastUrl.current)
       lastUrl.current = url
@@ -142,7 +114,7 @@ export default function Builder() {
     } finally {
       setBusy(false)
     }
-  }, [selectedIds, mode, personId, chosen, overrides])
+  }, [selectedIds, chosen, overrides])
 
   // Debounced: dragging a slider should not fire a render per pixel.
   useEffect(() => {
@@ -171,11 +143,7 @@ export default function Builder() {
       const o = overrides[c] ?? {}
       return [{ item_id: id, scale: o.scale ?? null, x: o.x ?? null, y: o.y ?? null }]
     })
-    const body = {
-      name: name.trim() || 'Untitled outfit',
-      person_photo_id: mode === 'person' ? personId : null,
-      items: payload,
-    }
+    const body = { name: name.trim() || 'Untitled outfit', items: payload }
 
     setSaving(true)
     // Deliberately not the `error` state: renderPreview clears that on every
@@ -193,7 +161,6 @@ export default function Builder() {
   }
 
   const byCategory = (c: Category) => items.filter((i) => i.category === c)
-  const markedPeople = people.filter((p) => p.anchors)
 
   return (
     <div className="stack">
@@ -204,30 +171,6 @@ export default function Builder() {
       {notices.map((n) => (
         <div key={n} className="banner"><span>{n}</span></div>
       ))}
-
-      <div className="tabs">
-        <button className={`tab ${mode === 'flatlay' ? 'active' : ''}`}
-                onClick={() => setMode('flatlay')}>
-          Flat lay
-        </button>
-        <button className={`tab ${mode === 'person' ? 'active' : ''}`}
-                onClick={() => setMode('person')} disabled={!markedPeople.length}>
-          On me
-        </button>
-      </div>
-
-      {mode === 'person' && !markedPeople.length && (
-        <div className="banner">
-          <span>Add a photo of yourself and place the body points first.</span>
-        </div>
-      )}
-
-      {mode === 'person' && markedPeople.length > 1 && (
-        <select value={personId ?? ''} onChange={(e) => setPersonId(e.target.value)}
-                aria-label="Which photo">
-          {markedPeople.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-        </select>
-      )}
 
       <div style={{ position: 'relative', minHeight: 240 }}>
         {preview ? (

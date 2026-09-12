@@ -65,7 +65,7 @@ letting a throw look like a dead button.
 
 ## Invariants
 
-Three rules the code depends on. Breaking any of them fails quietly, months
+Four rules the code depends on. Breaking any of them fails quietly, months
 later, rather than at the point of the mistake.
 
 1. **Stored paths are relative to `DATA_DIR`.** `storage.py` is the only module
@@ -75,7 +75,12 @@ later, rather than at the point of the mistake.
 2. **Ids that become path segments are server-generated UUID4.** The client's
    `upload_key` is client-supplied and must only ever be a bound query
    parameter, never a filesystem component.
-3. **`name_source='user'` is permanent.** Background removal finishes *after*
+3. **Migrations are forward-only and run at boot.** `Database.__init__` calls
+   `migrate()`, so an upgrade happens the moment the new image starts. Adding a
+   column is safe; dropping one strands the previous image, which will crash
+   reading it. `test_migrations.py` boots the current code against a seeded v1
+   database and asserts nothing is lost.
+4. **`name_source='user'` is permanent.** Background removal finishes *after*
    the user has often already typed a name, so the pipeline writes back with
    per-field SQL guards rather than saving a row snapshot it read earlier.
 
@@ -95,6 +100,24 @@ Background-removal providers live in an explicit dict in `imaging/bg_removal.py`
 (not decorator registration). The chain returns the registry *key*, not the
 provider's `name` attribute — that key is what `BG_PROVIDER_PRIORITY` lists and
 what `?method=` accepts, so it is what belongs in `items.bg_method`.
+
+`imaging/tryon.py` mirrors that file for virtual try-on, deliberately rather than
+sharing a generic chain: the call shapes differ, and so do the policies — falling
+bria→u2net costs nine seconds, falling fashn→ComfyUI costs minutes and may cost
+money. Same trap applies, same rule: it returns the registry key.
+
+Each ComfyUI try-on workflow is its own registry key (`comfyui:<filename>`),
+built by globbing `DATA_DIR/workflows/tryon`, the way `bria` and `u2net` are two
+keys over one `RembgProvider`. `comfyui:*` in the priority list expands to
+whatever is on disk. Graphs must be exported **Save (API Format)** — the UI
+format has no substitution tokens and `/prompt` rejects it — and `available()`
+checks for the tokens so that failure is one startup line, not a 400 per render.
+
+A try-on is a job, not a request (`tryon_jobs`, keyed by signature). Two things
+follow: duplicate presses are a primary-key conflict rather than a lock, and the
+background guarantee lives in `tryon_service.py`, not in any provider — only a
+crop around the body is sent, and it is composited back through the wearer's
+mask. No provider's own mask parameter is trusted for this.
 
 Layout constants live in `imaging/compose.py` and are served at
 `/api/layout-rules` along with the category list. The SPA drives its tabs,
@@ -169,6 +192,11 @@ written into the bind-mounted `./data` belong to the host user. Consequences:
 - `./data` must exist and be owned by the host user before compose starts, or
   Docker creates it as root. `make up` does this; a bare `docker compose up`
   does not.
+
+`DATA_DIR` holds one non-`users/` tree that matters: `workflows/`, the
+hand-exported ComfyUI graphs. Nothing in the database references them, so
+`verify()` ignores them — but `backup.create()` includes them deliberately,
+since re-exporting a graph by hand after a restore is miserable.
 
 Docker here is the snap build, which cannot bind-mount paths outside `$HOME`.
 Mount from inside the repo, not `/tmp` -- a mount it cannot satisfy attaches

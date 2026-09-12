@@ -41,6 +41,21 @@ CATEGORY_ORDER: list[Category] = [
 ]
 
 
+class Strategy(StrEnum):
+    """How an outfit's garments are handed to a try-on model.
+
+    Lives here rather than in tryon.py because it backs a DB CHECK constraint,
+    FastAPI validation and a value served to the SPA.
+    """
+
+    # One pass: the whole outfit composed onto a single white sheet. The face is
+    # re-rendered once, so identity drifts least.
+    SHEET = "sheet"
+    # One pass per garment, innermost first. Better per-garment fidelity, but
+    # every pass re-renders the wearer.
+    LAYERED = "layered"
+
+
 class ItemStatus(StrEnum):
     DRAFT = "draft"
     PROCESSING = "processing"
@@ -118,31 +133,15 @@ class BulkUpdate(BaseModel):
 
 # --- persons ---------------------------------------------------------------
 
-# Anchor names are fixed; each is stored normalised 0..1 against the photo.
-ANCHOR_KEYS = [
-    "head_top",
-    "shoulder_l",
-    "shoulder_r",
-    "chest",
-    "waist",
-    "hips",
-    "knee_l",
-    "knee_r",
-    "ankle_l",
-    "ankle_r",
-]
-
-
-class Point(BaseModel):
-    x: float = Field(ge=-0.5, le=1.5)
-    y: float = Field(ge=-0.5, le=1.5)
-
 
 class PersonOut(BaseModel):
     id: str
     name: str
     is_default: bool
-    anchors: dict[str, Point] | None = None
+    background_removed: bool = False
+    # True once segmentation has run: the try-on can then protect the background
+    # and crop to the body. False just means it renders against the whole photo.
+    segmented: bool = False
     width: int | None = None
     height: int | None = None
     created_at: str
@@ -151,17 +150,7 @@ class PersonOut(BaseModel):
 class PersonUpdate(BaseModel):
     name: str | None = Field(default=None, max_length=NAME_MAX_LEN)
     is_default: bool | None = None
-    anchors: dict[str, Point] | None = None
-
-    @field_validator("anchors")
-    @classmethod
-    def _known_anchors(cls, v: dict[str, Point] | None) -> dict[str, Point] | None:
-        if v is None:
-            return None
-        unknown = set(v) - set(ANCHOR_KEYS)
-        if unknown:
-            raise ValueError(f"unknown anchor(s): {sorted(unknown)}")
-        return v
+    background_removed: bool | None = None
 
 
 # --- outfits ---------------------------------------------------------------

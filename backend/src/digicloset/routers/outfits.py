@@ -8,9 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 
 from ..auth import User, current_user
-from ..config import Settings
 from ..db import Database, utcnow
-from ..deps import get_db, get_settings, get_storage
+from ..deps import get_db, get_storage
 from ..models import OutfitIn, OutfitItemIn, OutfitOut
 from ..rendering import (
     CACHE_CONTROL,
@@ -149,7 +148,6 @@ def render_saved_outfit(
     user: User = Depends(current_user),
     db: Database = Depends(get_db),
     storage: Storage = Depends(get_storage),
-    settings: Settings = Depends(get_settings),
 ) -> Response:
     """The saved outfit's picture, cached under a content-addressed name.
 
@@ -176,11 +174,9 @@ def render_saved_outfit(
         image = render_outfit(
             db,
             storage,
-            settings,
             user,
             item_ids=outfit_item_ids(outfit),
             overrides=outfit_overrides(outfit),
-            person_id=outfit.person_photo_id,
         )
         write_renders(storage, user.id, outfit_id, sig, image)
 

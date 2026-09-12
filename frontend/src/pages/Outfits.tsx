@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { ApiError, api } from '../api/client'
-import type { Outfit } from '../api/types'
+import type { Outfit, TryOnJob } from '../api/types'
 
 /** Saved outfits, newest edit first (the API already orders them that way). */
 export default function Outfits() {
@@ -12,6 +12,16 @@ export default function Outfits() {
   const [renaming, setRenaming] = useState<string | null>(null)
   const [draftName, setDraftName] = useState('')
   const [broken, setBroken] = useState<Set<string>>(new Set())
+  const [tryOnReady, setTryOnReady] = useState<boolean | null>(null)
+
+  // Whether any try-on provider is configured. Null while unknown, so the
+  // button is never briefly enabled and then taken away.
+  useEffect(() => {
+    void api
+      .health()
+      .then((h) => setTryOnReady(h.tryon_providers.length > 0))
+      .catch(() => setTryOnReady(false))
+  }, [])
 
   async function refresh() {
     setOutfits(await api.listOutfits())
@@ -104,6 +114,7 @@ export default function Outfits() {
                     {new Date(o.updated_at).toLocaleDateString()}
                   </p>
                   <div className="row" style={{ marginTop: 8, flexWrap: 'wrap' }}>
+                    <TryOnButton outfit={o} ready={tryOnReady} />
                     <button className="chip" onClick={() => navigate(`/build?outfit=${o.id}`)}>
                       Edit
                     </button>
@@ -130,7 +141,7 @@ export default function Outfits() {
  *
  * An <img> onError reports no status code, so a card that cannot render shows a
  * neutral tile -- tapping it fetches through ApiError, which is where the actual
- * reason ("place the body anchors first") can be shown.
+ * reason can be shown.
  */
 function OutfitThumb({
   outfit,
@@ -210,6 +221,102 @@ function OutfitThumb({
             )}
             {/* A phone has no Escape key, so the way out has to be visible. */}
             <button className="btn" onClick={close}>Close</button>
+          </div>
+        </div>
+      )}
+    </>
+  )
+}
+
+/**
+ * Generating this outfit onto a photo of the wearer.
+ *
+ * A job, not a request: every provider is a network call of ten seconds to a
+ * minute. The result is cached against the outfit, so this is a wait you pay
+ * once and never again unless the outfit changes.
+ */
+function TryOnButton({ outfit, ready }: { outfit: Outfit; ready: boolean | null }) {
+  const [job, setJob] = useState<TryOnJob | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const [elapsed, setElapsed] = useState(0)
+  const [open, setOpen] = useState(false)
+
+  const running = job?.status === 'queued' || job?.status === 'running'
+
+  // Poll while it runs, and stop the moment it is terminal.
+  useEffect(() => {
+    if (!running || !job) return
+    const started = Date.now()
+    const tick = setInterval(() => setElapsed(Math.round((Date.now() - started) / 1000)), 1000)
+    const poll = setInterval(() => {
+      void api
+        .tryOnJob(job.signature)
+        .then(setJob)
+        .catch((err) => setError(err instanceof ApiError ? err.message : 'Lost track of that'))
+    }, 2000)
+    return () => {
+      clearInterval(tick)
+      clearInterval(poll)
+    }
+  }, [running, job])
+
+  async function run(seed?: number) {
+    setError(null)
+    setElapsed(0)
+    try {
+      const started = await api.startTryOn(outfit.id, seed === undefined ? {} : { seed })
+      setJob(started)
+      if (started.status === 'done') setOpen(true)
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not start that')
+    }
+  }
+
+  useEffect(() => {
+    if (job?.status === 'done') setOpen(true)
+  }, [job?.status])
+
+  if (ready === false) {
+    return (
+      <button className="chip" disabled title="Virtual try-on isn't set up yet">
+        On me
+      </button>
+    )
+  }
+
+  return (
+    <>
+      <button className="chip" disabled={running || ready === null} onClick={() => void run()}>
+        {running ? `Generating… ${elapsed}s` : 'On me'}
+      </button>
+
+      {job?.status === 'failed' && (
+        <button className="chip" onClick={() => void run()}>Retry</button>
+      )}
+
+      {/* Visible, not a title attribute: a phone cannot hover, so a tooltip
+          here is the same as saying nothing. The provider's own sentence is
+          usually the actionable part ("no credits remaining"), so show it. */}
+      {(error || job?.status === 'failed') && (
+        <div className="error" style={{ width: '100%', marginTop: 8, fontSize: 13 }}>
+          {error ?? job?.error ?? "That didn't work."}
+        </div>
+      )}
+
+      {open && job?.status === 'done' && (
+        <div className="lightbox" role="dialog" aria-label={`${outfit.name} on you`}
+             onClick={() => setOpen(false)}>
+          <div className="lightbox-inner" onClick={(e) => e.stopPropagation()}>
+            <img src={api.tryOnImageUrl(job.signature)} alt={`${outfit.name} on you`} />
+            {job.skipped.length > 0 && (
+              <p className="card-meta">
+                {job.provider} could not wear: {job.skipped.join(', ')}
+              </p>
+            )}
+            <div className="row">
+              <button className="btn" onClick={() => void run(job.seed + 1)}>Try again</button>
+              <button className="btn" onClick={() => setOpen(false)}>Close</button>
+            </div>
           </div>
         </div>
       )}

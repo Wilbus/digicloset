@@ -1,21 +1,23 @@
-"""Photos of the wearer, and the body anchors garments are fitted to."""
+"""Photos of the wearer that outfits are tried on against."""
 
 from __future__ import annotations
 
-import json
 import sqlite3
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import FileResponse
 
 from ..auth import User, current_user
 from ..config import Settings
 from ..db import Database, utcnow
-from ..deps import get_db, get_settings, get_storage
+from ..deps import get_chain, get_db, get_settings, get_storage, get_worker
+from ..imaging.bg_removal import ProviderChain
 from ..imaging.ingest import load_normalised, sniff
+from ..imaging.person import process_person
 from ..models import PersonOut, PersonUpdate
 from ..routers.items import MEDIA_TYPES, _stream_to_disk
 from ..storage import Storage, is_valid_id, new_id
+from ..worker import Worker
 
 router = APIRouter(prefix="/api/persons", tags=["persons"])
 
@@ -25,7 +27,8 @@ def _row_to_person(row: sqlite3.Row) -> PersonOut:
         id=row["id"],
         name=row["name"],
         is_default=bool(row["is_default"]),
-        anchors=json.loads(row["anchors_json"]) if row["anchors_json"] else None,
+        background_removed=bool(row["background_removed"]),
+        segmented=bool(row["body_box_json"]),
         width=row["width"],
         height=row["height"],
         created_at=row["created_at"],
@@ -44,10 +47,13 @@ def _owned(db: Database, user: User, person_id: str) -> sqlite3.Row:
 @router.post("", response_model=PersonOut, status_code=status.HTTP_201_CREATED)
 async def upload_person(
     file: UploadFile = File(...),
+    remove_background: bool = Form(False),
     user: User = Depends(current_user),
     db: Database = Depends(get_db),
     storage: Storage = Depends(get_storage),
     settings: Settings = Depends(get_settings),
+    chain: ProviderChain = Depends(get_chain),
+    worker: Worker = Depends(get_worker),
 ) -> PersonOut:
     person_id = new_id()
     person_dir = storage.ensure(storage.person_dir(user.id, person_id))
@@ -65,25 +71,32 @@ async def upload_person(
     photo = person_dir / f"photo{ext}"
     staged.replace(photo)
 
-    # Anchors are normalised against the *displayed* (EXIF-corrected) image, so
-    # record those dimensions rather than the raw ones.
+    # Record the *displayed* (EXIF-corrected) dimensions rather than the raw
+    # ones: everything downstream measures against the upright image.
     upright = load_normalised(photo, settings.max_image_dim)
 
     existing = db.query("SELECT id FROM person_photos WHERE user_id = ?", (user.id,))
     db.execute(
         "INSERT INTO person_photos (id, user_id, name, image_path, is_default,"
-        " width, height, created_at) VALUES (?,?,?,?,?,?,?,?)",
+        " background_removed, width, height, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
         (
             person_id,
             user.id,
             f"Photo {len(existing) + 1}",
             storage.rel_path(photo),
             0 if existing else 1,  # the first photo becomes the default
+            int(remove_background),
             upright.width,
             upright.height,
             utcnow(),
         ),
     )
+
+    # Segment regardless of the checkbox: the cutout is only *shown* when the
+    # user asked for it, but the mask and body box it yields are what keep a
+    # try-on from repainting the background, which everyone wants.
+    worker.submit(process_person, db, storage, chain, settings.max_image_dim, person_id)
+
     return _row_to_person(db.one("SELECT * FROM person_photos WHERE id = ?", (person_id,)))
 
 
@@ -111,21 +124,21 @@ def update_person(
     row = _owned(db, user, person_id)
     fields = body.model_dump(exclude_unset=True)
 
-    anchors_json = row["anchors_json"]
-    if "anchors" in fields and fields["anchors"] is not None:
-        anchors_json = json.dumps(
-            {k: {"x": v["x"], "y": v["y"]} for k, v in fields["anchors"].items()}
-        )
-
     is_default = row["is_default"]
     if fields.get("is_default"):
         # Exactly one default per user.
         db.execute("UPDATE person_photos SET is_default=0 WHERE user_id=?", (user.id,))
         is_default = 1
 
+    background_removed = row["background_removed"]
+    if fields.get("background_removed") is not None:
+        # Free to flip: both variants come from the one segmentation pass, so
+        # this is a metadata change and never re-runs the job.
+        background_removed = int(fields["background_removed"])
+
     db.execute(
-        "UPDATE person_photos SET name=?, anchors_json=?, is_default=? WHERE id=?",
-        (fields.get("name") or row["name"], anchors_json, is_default, person_id),
+        "UPDATE person_photos SET name=?, is_default=?, background_removed=? WHERE id=?",
+        (fields.get("name") or row["name"], is_default, background_removed, person_id),
     )
     return _row_to_person(db.one("SELECT * FROM person_photos WHERE id = ?", (person_id,)))
 

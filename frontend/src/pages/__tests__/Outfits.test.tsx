@@ -28,6 +28,10 @@ vi.mock('../../api/client', () => ({
     deleteOutfit: vi.fn(async () => undefined),
     outfitRenderUrl: (id: string, variant: string) => `/api/outfits/${id}/render/${variant}`,
     outfitRender: vi.fn(async () => 'blob:full'),
+    health: vi.fn(async () => ({ tryon_providers: ['fashn'] })),
+    startTryOn: vi.fn(async () => ({ signature: 'a'.repeat(16), status: 'queued' })),
+    tryOnJob: vi.fn(async () => ({ signature: 'a'.repeat(16), status: 'done' })),
+    tryOnImageUrl: (sig: string) => `/api/tryon/${sig}/image`,
   },
 }))
 vi.mock('react-router-dom', async () => {
@@ -69,6 +73,15 @@ beforeEach(() => {
   vi.mocked(api.listOutfits).mockReset().mockResolvedValue([] as never)
   vi.mocked(api.updateOutfit).mockReset().mockResolvedValue({} as never)
   vi.mocked(api.deleteOutfit).mockReset().mockResolvedValue(undefined as never)
+  vi.mocked(api.health)
+    .mockReset()
+    .mockResolvedValue({ tryon_providers: ['fashn'] } as never)
+  vi.mocked(api.startTryOn)
+    .mockReset()
+    .mockResolvedValue({ signature: 'a'.repeat(16), status: 'queued', seed: 42 } as never)
+  vi.mocked(api.tryOnJob)
+    .mockReset()
+    .mockResolvedValue({ signature: 'a'.repeat(16), status: 'done', skipped: [], seed: 42 } as never)
 })
 
 describe('renaming', () => {
@@ -198,5 +211,102 @@ describe('navigation', () => {
   it('uses the singular for a one-piece outfit', async () => {
     await show([outfit({ items: [{ item_id: 'a', scale: null, x: null, y: null, rotation: null }] })])
     expect(screen.getByText(/1 piece[^s]/)).toBeInTheDocument()
+  })
+})
+
+describe('trying an outfit on', () => {
+  it('is offered when a provider is configured', async () => {
+    await show()
+    expect(screen.getByRole('button', { name: 'On me' })).toBeEnabled()
+  })
+
+  it('says so rather than looking dead when nothing is configured', async () => {
+    vi.mocked(api.health).mockResolvedValueOnce({ tryon_providers: [] } as never)
+    await show()
+
+    const button = await screen.findByRole('button', { name: 'On me' })
+    expect(button).toBeDisabled()
+    expect(button).toHaveAttribute('title', expect.stringContaining("isn't set up yet"))
+  })
+
+  it('polls a running job and shows the picture when it lands', async () => {
+    vi.mocked(api.startTryOn).mockResolvedValueOnce({
+      signature: 'b'.repeat(16),
+      status: 'running',
+    } as never)
+    vi.mocked(api.tryOnJob).mockResolvedValue({
+      signature: 'b'.repeat(16),
+      status: 'done',
+      skipped: [],
+      seed: 42,
+    } as never)
+
+    await show()
+    await userEvent.click(screen.getByRole('button', { name: 'On me' }))
+
+    // While it runs the button reports progress rather than inviting a second go.
+    expect(await screen.findByRole('button', { name: /Generating/ })).toBeDisabled()
+
+    const image = await screen.findByRole('img', { name: 'Friday on you' }, { timeout: 4000 })
+    expect(image).toHaveAttribute('src', `/api/tryon/${'b'.repeat(16)}/image`)
+  })
+
+  it('shows a cached try-on immediately', async () => {
+    vi.mocked(api.startTryOn).mockResolvedValueOnce({
+      signature: 'c'.repeat(16),
+      status: 'done',
+      skipped: [],
+      seed: 42,
+    } as never)
+
+    await show()
+    await userEvent.click(screen.getByRole('button', { name: 'On me' }))
+
+    expect(await screen.findByRole('img', { name: 'Friday on you' })).toBeInTheDocument()
+    expect(api.tryOnJob).not.toHaveBeenCalled()
+  })
+
+  it('offers a retry and shows why it failed', async () => {
+    vi.mocked(api.startTryOn).mockResolvedValueOnce({
+      signature: 'd'.repeat(16),
+      status: 'failed',
+      error: 'chatgpt: HTTP 429: You have no credits remaining.',
+      skipped: [],
+      seed: 42,
+    } as never)
+
+    await show()
+    await userEvent.click(screen.getByRole('button', { name: 'On me' }))
+
+    expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    // As visible text, not a title attribute: the phone this is built for
+    // cannot hover, so a tooltip is the same as saying nothing.
+    expect(screen.getByText(/You have no credits remaining/)).toBeInTheDocument()
+  })
+
+  it('surfaces a refusal to start instead of throwing', async () => {
+    vi.mocked(api.startTryOn).mockRejectedValueOnce(
+      new ApiError(409, 'add a photo of yourself first'),
+    )
+
+    await show()
+    await userEvent.click(screen.getByRole('button', { name: 'On me' }))
+
+    expect(await screen.findByText('add a photo of yourself first')).toBeInTheDocument()
+  })
+
+  it('re-seeds rather than repeating itself on try again', async () => {
+    vi.mocked(api.startTryOn).mockResolvedValueOnce({
+      signature: 'e'.repeat(16),
+      status: 'done',
+      skipped: [],
+      seed: 42,
+    } as never)
+
+    await show()
+    await userEvent.click(screen.getByRole('button', { name: 'On me' }))
+    await userEvent.click(await screen.findByRole('button', { name: 'Try again' }))
+
+    expect(api.startTryOn).toHaveBeenLastCalledWith('outfit-1', { seed: 43 })
   })
 })

@@ -6,6 +6,10 @@ teeth -- an outfit can be pointing at the photo being removed.
 
 from __future__ import annotations
 
+import json
+
+from PIL import Image
+
 from conftest import make_photo
 from digicloset.storage import Storage
 from helpers import ready_item
@@ -144,3 +148,85 @@ def test_an_unknown_photo_is_a_404(auth_client):
     assert auth_client.get(f"/api/persons/{unknown}/image").status_code == 404
     assert auth_client.patch(f"/api/persons/{unknown}", json={"name": "x"}).status_code == 404
     assert auth_client.delete(f"/api/persons/{unknown}").status_code == 404
+
+
+# --- segmentation ----------------------------------------------------------
+#
+# One background-removal pass at upload replaces what the user used to do by
+# hand: ten tapped body points per photo.
+
+
+def test_uploading_segments_the_photo(auth_client, drain, settings):
+    person = add_person(auth_client).json()
+    # Not segmented yet -- the job is queued, not awaited.
+    assert person["segmented"] is False
+    drain()
+
+    row = auth_client.app_state.db.one("SELECT * FROM person_photos WHERE id = ?", (person["id"],))
+    box = json.loads(row["body_box_json"])
+    assert len(box) == 4
+    # make_photo puts its subject in the middle half of the frame.
+    assert 0.2 < box[0] < 0.3 and 0.7 < box[2] < 0.8
+    assert all(0.0 <= v <= 1.0 for v in box)
+
+    cutout = Storage(settings.data_dir).abs_path(row["cutout_path"])
+    assert cutout.is_file()
+    assert Image.open(cutout).mode == "RGBA"
+
+    assert auth_client.get("/api/persons").json()[0]["segmented"] is True
+
+
+def test_a_photo_that_will_not_segment_is_still_usable(auth_client, drain, fake_provider):
+    """A blank wall yields no person. That is not an upload failure."""
+    fake_provider.works = False
+    resp = add_person(auth_client)
+    assert resp.status_code == 201
+    drain()
+
+    row = auth_client.app_state.db.one(
+        "SELECT * FROM person_photos WHERE id = ?", (resp.json()["id"],)
+    )
+    assert row["body_box_json"] is None
+    assert row["cutout_path"] is None
+    # Still listed, still servable: it just goes to the model whole.
+    assert auth_client.get("/api/persons").json()[0]["segmented"] is False
+    assert auth_client.get(f"/api/persons/{resp.json()['id']}/image").status_code == 200
+
+
+def test_an_empty_photo_is_not_mistaken_for_a_person(auth_client, drain):
+    """A flat image segments to nothing; recording a whole-frame box would aim
+    the try-on at the room."""
+    blank = make_photo(size=(600, 1000), bg=(255, 255, 255), fg=(255, 255, 255))
+    person = add_person(auth_client, data=blank).json()
+    drain()
+
+    row = auth_client.app_state.db.one("SELECT * FROM person_photos WHERE id = ?", (person["id"],))
+    assert row["body_box_json"] is None
+
+
+def test_background_removal_is_chosen_at_upload(auth_client):
+    off = add_person(auth_client).json()
+    assert off["background_removed"] is False
+
+    on = auth_client.post(
+        "/api/persons",
+        files={"file": ("me.jpg", make_photo(size=(600, 1000)), "image/jpeg")},
+        data={"remove_background": "true"},
+    ).json()
+    assert on["background_removed"] is True
+
+
+def test_toggling_background_removal_does_not_resegment(auth_client, drain, fake_provider):
+    person = add_person(auth_client).json()
+    drain()
+    calls = fake_provider.calls
+
+    flipped = auth_client.patch(
+        f"/api/persons/{person['id']}", json={"background_removed": True}
+    ).json()
+    drain()
+
+    assert flipped["background_removed"] is True
+    # Both variants come from the one pass already done, so this is metadata.
+    assert fake_provider.calls == calls
+    assert flipped["segmented"] is True

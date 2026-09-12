@@ -6,7 +6,7 @@ import logging
 from datetime import UTC, datetime, timedelta
 
 from .auth import purge_expired_sessions
-from .db import Database
+from .db import Database, utcnow
 from .storage import Storage
 
 log = logging.getLogger(__name__)
@@ -34,8 +34,27 @@ def sweep_drafts(db: Database, storage: Storage, ttl_hours: int) -> int:
     return len(rows)
 
 
+def fail_interrupted_tryons(db: Database) -> int:
+    """Mark try-on jobs that did not survive a restart.
+
+    Deliberately not resubmitted: a boot that immediately starts several
+    minute-long renders is a bad boot. The client polls, sees the failure, and
+    offers to try again -- which is honest about what happened.
+    """
+    rows = db.query("SELECT signature FROM tryon_jobs WHERE status IN ('queued','running')")
+    if rows:
+        db.execute(
+            "UPDATE tryon_jobs SET status='failed', error='interrupted by a restart',"
+            " finished_at=? WHERE status IN ('queued','running')",
+            (utcnow(),),
+        )
+        log.info("marked %d interrupted try-on job(s) as failed", len(rows))
+    return len(rows)
+
+
 def run_housekeeping(db: Database, storage: Storage, ttl_hours: int) -> dict[str, int]:
     return {
         "drafts": sweep_drafts(db, storage, ttl_hours),
         "sessions": purge_expired_sessions(db),
+        "interrupted_tryons": fail_interrupted_tryons(db),
     }

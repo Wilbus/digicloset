@@ -15,6 +15,7 @@ from PIL import Image
 
 from digicloset.config import Settings
 from digicloset.imaging.bg_removal import BgRemovalProvider, ProviderChain
+from digicloset.imaging.tryon import TryOnChain, TryOnProvider
 from digicloset.main import create_app
 
 
@@ -70,12 +71,72 @@ def client(settings, fake_provider):
         yield c
 
 
+class FakeTryOn(TryOnProvider):
+    """Paints each garment's colour across the wearer. Deterministic, instant.
+
+    Records what it was shown, because the things worth asserting about a try-on
+    are order and framing rather than realism: which garments arrived, in what
+    order, and at what size.
+    """
+
+    name = "fake"
+
+    def __init__(self, *, works: bool = True) -> None:
+        self.works = works
+        self.calls = 0
+        self.seen: list[tuple] = []
+        self.repaint_everything = False
+
+    def available(self) -> bool:
+        return True
+
+    def render(self, request):
+        self.calls += 1
+        self.seen.append(
+            (tuple(g.category for g in request.ordered()), request.person.size, request.seed)
+        )
+        if not self.works:
+            raise RuntimeError("fake try-on failure")
+
+        out = request.person.convert("RGB").copy()
+        if self.repaint_everything:
+            # The worst-case provider: returns something entirely unlike the
+            # input. Used to prove the background guarantee holds anyway.
+            return Image.new("RGB", out.size, (255, 0, 255))
+
+        w, h = out.size
+        for i, garment in enumerate(request.ordered()):
+            band = h // max(1, len(request.garments))
+            cutout = garment.cutout.convert("RGB")
+            colour = cutout.getpixel((cutout.width // 2, cutout.height // 2))
+            out.paste(colour, (w // 4, i * band, 3 * w // 4, (i + 1) * band))
+        return out
+
+
+@pytest.fixture
+def fake_tryon():
+    return FakeTryOn()
+
+
+@pytest.fixture
+def tryon_client(auth_client, fake_tryon):
+    """A signed-in client whose try-on chain is the fake.
+
+    Swapped after lifespan, exactly as the background-removal chain is.
+    """
+    auth_client.app_state.tryon_chain = TryOnChain({"fake": fake_tryon}, ["fake"])
+    return auth_client
+
+
 @pytest.fixture
 def drain(client):
     """Wait for queued background image jobs to finish."""
 
     def _drain():
+        # Both pools: a try-on job can be queued by a request that an item job
+        # is still behind, and a test should not have to know which is which.
         client.app_state.worker.drain(timeout=30)
+        client.app_state.tryon_worker.drain(timeout=60)
 
     return _drain
 

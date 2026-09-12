@@ -1,15 +1,14 @@
 import { useEffect, useRef, useState } from 'react'
-import { api } from '../api/client'
-import { REQUIRED_ANCHORS, type Person, type Point } from '../api/types'
-import AnchorEditor from '../components/AnchorEditor'
+import { ApiError, api } from '../api/client'
+import type { Person } from '../api/types'
 import { useSession } from '../session'
 
 export default function Persons() {
   const { user, signOut } = useSession()
   const [people, setPeople] = useState<Person[]>([])
-  const [editing, setEditing] = useState<Person | null>(null)
-  const [anchors, setAnchors] = useState<Record<string, Point>>({})
   const [busy, setBusy] = useState(false)
+  const [removeBackground, setRemoveBackground] = useState(false)
+  const [error, setError] = useState<string | null>(null)
   const fileRef = useRef<HTMLInputElement>(null)
 
   async function refresh() {
@@ -25,23 +24,12 @@ export default function Persons() {
     e.target.value = ''
     if (!file) return
     setBusy(true)
+    setError(null)
     try {
-      const person = await api.uploadPerson(file)
+      await api.uploadPerson(file, removeBackground)
       await refresh()
-      setEditing(person)
-      setAnchors({})
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function saveAnchors() {
-    if (!editing) return
-    setBusy(true)
-    try {
-      await api.updatePerson(editing.id, { anchors })
-      await refresh()
-      setEditing(null)
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not upload that photo')
     } finally {
       setBusy(false)
     }
@@ -49,32 +37,12 @@ export default function Persons() {
 
   async function remove(person: Person) {
     if (!confirm(`Delete ${person.name}?`)) return
-    await api.deletePerson(person.id)
-    await refresh()
-  }
-
-  if (editing) {
-    const ready = REQUIRED_ANCHORS.every((k) => anchors[k])
-    return (
-      <div className="stack">
-        <h1 style={{ margin: 0, fontSize: 22 }}>Mark your body points</h1>
-        <p className="muted" style={{ margin: 0 }}>
-          Tap where each point is. Clothes are fitted to these, so a rough
-          placement is enough — you can drag to adjust.
-        </p>
-        <AnchorEditor
-          imageUrl={api.personImageUrl(editing.id)}
-          anchors={anchors}
-          onChange={setAnchors}
-        />
-        <div className="row">
-          <button className="btn btn-primary" disabled={!ready || busy} onClick={saveAnchors}>
-            Save
-          </button>
-          <button className="btn" onClick={() => setEditing(null)}>Cancel</button>
-        </div>
-      </div>
-    )
+    try {
+      await api.deletePerson(person.id)
+      await refresh()
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not delete that photo')
+    }
   }
 
   return (
@@ -85,13 +53,22 @@ export default function Persons() {
       </div>
 
       <p className="muted" style={{ margin: 0 }}>
-        Upload a full-body photo to preview outfits on yourself.
+        Upload a full-body photo to try outfits on yourself. Nothing to mark up —
+        just the photo.
       </p>
+
+      <label className="row" style={{ gap: 8 }}>
+        <input type="checkbox" checked={removeBackground} style={{ width: 'auto' }}
+               onChange={(e) => setRemoveBackground(e.target.checked)} />
+        <span>Remove the background</span>
+      </label>
 
       <button className="btn btn-primary" disabled={busy} onClick={() => fileRef.current?.click()}>
         {busy ? <span className="spinner" /> : 'Add a photo'}
       </button>
       <input ref={fileRef} type="file" accept="image/*" onChange={upload} hidden />
+
+      {error && <div className="error">{error}</div>}
 
       {people.length === 0 ? (
         <div className="empty">No photos yet.</div>
@@ -104,14 +81,8 @@ export default function Persons() {
                    style={{ objectFit: 'cover' }} />
               <div className="card-body">
                 <p className="card-name">{p.name}</p>
-                <p className="card-meta">
-                  {p.anchors ? 'Points placed' : 'Needs body points'}
-                </p>
+                {p.background_removed && <p className="card-meta">Background removed</p>}
                 <div className="row" style={{ marginTop: 8, flexWrap: 'wrap' }}>
-                  <button className="chip"
-                          onClick={() => { setEditing(p); setAnchors(p.anchors ?? {}) }}>
-                    {p.anchors ? 'Edit points' : 'Place points'}
-                  </button>
                   {!p.is_default && (
                     <button className="chip"
                             onClick={() => api.updatePerson(p.id, { is_default: true }).then(refresh)}>

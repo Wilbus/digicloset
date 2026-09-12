@@ -8,6 +8,8 @@ from pathlib import Path
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from .models import Strategy
+
 # Sentinel used by .env.example. Booting with this in a non-debug run is refused.
 INSECURE_SECRET = "change-me"
 
@@ -46,6 +48,40 @@ class Settings(BaseSettings):
     comfyui_url: str = ""
     comfyui_workflow_path: str = ""
 
+    # --- virtual try-on ----------------------------------------------------
+    # Ordered fallback chain, hosted first. `comfyui:*` expands to every
+    # workflow found in the workflow directory, in filename order, so dropping
+    # one in makes it live without editing this.
+    #
+    # Every tier needs credentials or a ComfyUI box: with none configured the
+    # chain is empty and the feature reports itself unavailable rather than
+    # quietly doing something worse.
+    tryon_provider_priority: str = "fashn,chatgpt,comfyui:*"
+    tryon_strategy: Strategy = Strategy.SHEET
+    tryon_seed: int = 42
+    tryon_prompt: str = (
+        "Edit the flat-laid clothing items onto the person in the image. Keep the "
+        "person's face, hair, body shape, pose and background unchanged."
+    )
+    # How far past the wearer's silhouette a garment may spill before the
+    # background composite clips it. A coat is wider than the tee it replaced.
+    tryon_mask_dilate: float = 0.10
+    tryon_max_queued: int = 3
+
+    fashn_api_key: str = ""
+    fashn_model: str = "tryon-max"
+    fashn_mode: str = "balanced"
+    fashn_resolution: str = "1k"
+
+    # Reuses openai_api_key. Separate model setting: the background-removal
+    # provider pins its own and they upgrade independently.
+    openai_tryon_model: str = "gpt-image-2"
+    openai_input_fidelity: str = "high"
+
+    # Reuses comfyui_url. One workflow per file, each exported with
+    # "Save (API Format)" -- the UI format /prompt rejects.
+    comfyui_tryon_workflow_dir: Path | None = None
+
     # --- admin -------------------------------------------------------------
     admin_token: str = ""
 
@@ -54,9 +90,28 @@ class Settings(BaseSettings):
     def _absolute_data_dir(cls, v: Path) -> Path:
         return v.expanduser().resolve()
 
+    @field_validator("comfyui_tryon_workflow_dir", mode="before")
+    @classmethod
+    def _blank_is_unset(cls, v: object) -> object:
+        """An empty value in .env means "use the default", not the cwd.
+
+        Every other optional setting here is a string, where empty reads as
+        unset. This one is a Path, and Path("") is "." -- which would silently
+        look for workflows in the working directory instead of under DATA_DIR.
+        """
+        return None if isinstance(v, str) and not v.strip() else v
+
     @property
     def provider_order(self) -> list[str]:
         return [p.strip() for p in self.bg_provider_priority.split(",") if p.strip()]
+
+    @property
+    def tryon_order(self) -> list[str]:
+        return [p.strip() for p in self.tryon_provider_priority.split(",") if p.strip()]
+
+    @property
+    def tryon_workflow_dir(self) -> Path:
+        return self.comfyui_tryon_workflow_dir or self.data_dir / "workflows" / "tryon"
 
     @property
     def max_upload_bytes(self) -> int | None:

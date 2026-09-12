@@ -1,11 +1,13 @@
 import type {
   Category,
+  Health,
   Item,
   LayoutRules,
   Outfit,
   OutfitBody,
   Person,
-  Point,
+  TryOnJob,
+  TryOnStrategy,
   User,
 } from './types'
 
@@ -127,15 +129,16 @@ export const api = {
   // --- people -------------------------------------------------------------
   listPersons: () => request<Person[]>('/api/persons'),
 
-  uploadPerson: (file: File) => {
+  uploadPerson: (file: File, removeBackground = false) => {
     const form = new FormData()
     form.append('file', file)
+    form.append('remove_background', String(removeBackground))
     return request<Person>('/api/persons', { method: 'POST', body: form })
   },
 
   updatePerson: (
     id: string,
-    patch: { name?: string; is_default?: boolean; anchors?: Record<string, Point> },
+    patch: { name?: string; is_default?: boolean; background_removed?: boolean },
   ) => request<Person>(`/api/persons/${id}`, { method: 'PATCH', body: JSON.stringify(patch) }),
 
   deletePerson: (id: string) => request<void>(`/api/persons/${id}`, { method: 'DELETE' }),
@@ -163,6 +166,23 @@ export const api = {
   outfitRender: (id: string, variant: 'full' | 'thumb') =>
     blobRequest(`/api/outfits/${id}/render/${variant}`),
 
+  // --- try-on ---------------------------------------------------------------
+  startTryOn: (
+    outfitId: string,
+    body: { strategy?: TryOnStrategy; seed?: number; provider?: string; person_id?: string } = {},
+  ) =>
+    request<TryOnJob>(`/api/outfits/${outfitId}/tryon`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  tryOnJob: (signature: string) => request<TryOnJob>(`/api/tryon/${signature}`),
+
+  /** For <img src>: the ETag does the caching, so no blob bookkeeping. */
+  tryOnImageUrl: (signature: string) => `/api/tryon/${signature}/image`,
+
+  health: () => request<Health>('/api/health'),
+
   // --- preview ------------------------------------------------------------
   layoutRules: () => request<LayoutRules>('/api/layout-rules'),
 
@@ -173,8 +193,8 @@ export const api = {
    * so a preview can never disagree with the outfit that gets saved.
    */
   preview: (
-    kind: 'flatlay' | 'person',
-    body: { item_ids: string[]; person_id?: string; overrides?: Record<string, object> },
+    kind: 'flatlay',
+    body: { item_ids: string[]; overrides?: Record<string, object> },
   ): Promise<string> =>
     blobRequest(`/api/preview/${kind}`, { method: 'POST', body: JSON.stringify(body) }),
 }

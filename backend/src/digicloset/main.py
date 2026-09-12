@@ -20,7 +20,9 @@ from .config import Settings, get_settings
 from .db import Database
 from .imaging.bg_removal import build_chain, warn_about_memory
 from .imaging.ingest import register_heif
+from .imaging.tryon import build_tryon_chain
 from .maintenance import run_housekeeping
+from .models import Strategy
 from .storage import Storage
 from .worker import Worker
 
@@ -47,7 +49,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _require_writable(settings.data_dir)
         app.state.db = Database(settings.db_path)
         app.state.chain = build_chain(settings)
+        app.state.tryon_chain = build_tryon_chain(settings)
         app.state.worker = Worker(settings.worker_threads)
+        # I/O-bound, and holds no model: one is plenty and costs no memory.
+        app.state.tryon_worker = Worker(1)
 
         log.info(
             "digicloset %s ready; data=%s providers=%s",
@@ -66,11 +71,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         if warning := warn_about_memory(app.state.chain, settings.worker_threads):
             log.warning(warning)
+
+        # Say so loudly. Every try-on tier needs a credential or a ComfyUI box,
+        # so an untouched install has none -- and a feature that silently does
+        # nothing is worse than one that says it is not set up.
+        if tryon := app.state.tryon_chain.names():
+            log.info("virtual try-on providers: %s", ", ".join(tryon))
+        else:
+            log.error(
+                "virtual try-on is unavailable: no provider is configured. Set "
+                "FASHN_API_KEY or OPENAI_API_KEY, or point COMFYUI_URL at a "
+                "ComfyUI server and add a workflow to %s",
+                settings.tryon_workflow_dir,
+            )
         run_housekeeping(app.state.db, app.state.storage, settings.draft_ttl_hours)
 
         try:
             yield
         finally:
+            app.state.tryon_worker.shutdown()
             app.state.worker.shutdown()
             app.state.db.close()
 
@@ -85,7 +104,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.state.settings = settings
 
-    from .routers import admin, auth, items, outfits, persons, preview
+    from .routers import admin, auth, items, outfits, persons, preview, tryon
 
     app.include_router(admin.router)
     app.include_router(auth.router)
@@ -93,6 +112,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(persons.router)
     app.include_router(outfits.router)
     app.include_router(preview.router)
+    app.include_router(tryon.router)
 
     @app.get("/api/health")
     def health() -> JSONResponse:
@@ -101,6 +121,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "status": "ok",
                 "version": __version__,
                 "providers": app.state.chain.names(),
+                "tryon_providers": app.state.tryon_chain.names(),
+                "tryon_strategies": [s.value for s in Strategy],
+                "tryon_default_strategy": settings.tryon_strategy.value,
                 "schema_version": app.state.db.schema_version,
             }
         )

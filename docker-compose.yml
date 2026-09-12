@@ -22,6 +22,9 @@ services:
       # interpolation below (shell, then .env, then this default). `make e2e`
       # uses that to run the browser suite against the cheap fast model.
       BG_PROVIDER_PRIORITY: ${BG_PROVIDER_PRIORITY:-bria,u2net,opencv}
+      # Same precedence trick: shell, then .env, then this default. Lets a run
+      # try a different chain without editing .env.
+      TRYON_PROVIDER_PRIORITY: ${TRYON_PROVIDER_PRIORITY:-fashn,chatgpt,comfyui:*}
     volumes:
       # The entire application state. Copy this directory to migrate hosts.
       - ./data:/data
