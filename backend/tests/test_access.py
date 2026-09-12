@@ -6,6 +6,8 @@ here rather than quietly serving one user's wardrobe to anyone who asks.
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 
 PROTECTED = [
@@ -61,3 +63,48 @@ def test_health_reports_the_usable_providers(client):
     # The list is the first thing to check when cutouts stop working: a
     # provider whose weights are unreadable drops off it silently.
     assert body["providers"] == ["fake"]
+
+
+# --- logging ----------------------------------------------------------------
+#
+# Uvicorn configures only its own loggers, so an app that configures none of its
+# own gets logging's last-resort handler: WARNING and above, no timestamp. The
+# startup summary of which providers came up is INFO, so it was being written
+# and thrown away, and `docker compose logs` showed a silent boot.
+
+
+def test_the_apps_own_info_lines_are_not_thrown_away():
+    from digicloset.main import configure_logging
+
+    root = logging.getLogger()
+    saved_handlers, saved_level = root.handlers[:], root.level
+    for handler in saved_handlers:
+        root.removeHandler(handler)
+    # No handler and WARNING: the state uvicorn leaves the root logger in.
+    root.setLevel(logging.WARNING)
+    try:
+        assert not logging.getLogger("digicloset.main").isEnabledFor(logging.INFO)
+
+        configure_logging("INFO")
+
+        assert root.handlers, "the root logger still has no handler of its own"
+        assert logging.getLogger("digicloset.main").isEnabledFor(logging.INFO)
+    finally:
+        for handler in root.handlers[:]:
+            root.removeHandler(handler)
+        for handler in saved_handlers:
+            root.addHandler(handler)
+        root.setLevel(saved_level)
+
+
+def test_an_embedding_application_keeps_its_own_logging():
+    """basicConfig no-ops when handlers exist. That is what leaves pytest's own
+    capture -- and anyone embedding this app -- in charge."""
+    from digicloset.main import configure_logging
+
+    root = logging.getLogger()
+    before = root.handlers[:]
+
+    configure_logging("DEBUG")
+
+    assert root.handlers == before

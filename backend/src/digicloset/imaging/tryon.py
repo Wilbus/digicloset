@@ -85,6 +85,17 @@ class TryOnProvider(ABC):
     def render(self, request: TryOnRequest) -> Image.Image:
         """Return the person wearing the outfit, at the size of ``request.person``."""
 
+    def unavailable_reason(self) -> str | None:
+        """Why a tier someone evidently set up still cannot run, or None.
+
+        None also covers "not configured at all". A dormant tier is the normal
+        state of a fresh install and must not warn about itself -- the startup
+        error for an empty chain already says the feature is not set up. This is
+        for the other case: a URL with a typo in it, or a workflow exported in
+        the wrong format, where something was asked for and is quietly broken.
+        """
+        return None
+
 
 @dataclass
 class TryOnResult:
@@ -175,6 +186,7 @@ def build_tryon_chain(settings) -> TryOnChain:
     missing must never stop the container booting and serving the closet.
     """
     from .providers.comfyui_tryon import discover
+    from .providers.fashn_local_tryon import FashnLocalTryOnProvider
     from .providers.fashn_tryon import FashnTryOnProvider
     from .providers.openai_tryon import OpenAITryOnProvider
 
@@ -186,6 +198,12 @@ def build_tryon_chain(settings) -> TryOnChain:
             model=settings.fashn_model,
             mode=settings.fashn_mode,
             resolution=settings.fashn_resolution,
+        ),
+        "fashn-local": FashnLocalTryOnProvider(
+            base_url=settings.fashn_local_url,
+            timesteps=settings.fashn_local_timesteps,
+            guidance=settings.fashn_local_guidance,
+            segmentation_free=settings.fashn_local_segmentation_free,
         ),
         "chatgpt": OpenAITryOnProvider(
             api_key=settings.openai_api_key,

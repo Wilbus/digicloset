@@ -43,6 +43,11 @@ class Settings(BaseSettings):
     # bria first: u2net segments at 320x320 and loses low-contrast edges.
     bg_provider_priority: str = "bria,u2net,opencv"
 
+    # Uvicorn configures its own loggers and leaves the root one alone, so
+    # without a handler of our own everything the app says below WARNING is
+    # discarded -- including the startup summary of what actually came up.
+    log_level: str = "INFO"
+
     # --- optional background-removal providers -----------------------------
     openai_api_key: str = ""
     comfyui_url: str = ""
@@ -56,7 +61,7 @@ class Settings(BaseSettings):
     # Every tier needs credentials or a ComfyUI box: with none configured the
     # chain is empty and the feature reports itself unavailable rather than
     # quietly doing something worse.
-    tryon_provider_priority: str = "fashn,chatgpt,comfyui:*"
+    tryon_provider_priority: str = "fashn,fashn-local,chatgpt,comfyui:*"
     tryon_strategy: Strategy = Strategy.SHEET
     tryon_seed: int = 42
     tryon_prompt: str = (
@@ -72,6 +77,15 @@ class Settings(BaseSettings):
     fashn_model: str = "tryon-max"
     fashn_mode: str = "balanced"
     fashn_resolution: str = "1k"
+
+    # A FASHN VTON 1.5 server of your own. segmentation_free defaults to False
+    # here though the server's own default is True: leaving the worn garment
+    # unmasked shows trouser legs under a pair of shorts, and a closet cannot
+    # know in advance whether a swap shrinks coverage.
+    fashn_local_url: str = ""
+    fashn_local_timesteps: int = 30
+    fashn_local_guidance: float = 1.5
+    fashn_local_segmentation_free: bool = False
 
     # Reuses openai_api_key. Separate model setting: the background-removal
     # provider pins its own and they upgrade independently.

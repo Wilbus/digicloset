@@ -157,6 +157,7 @@ keys that would enable it.
 | key | what it is | what leaves your network |
 |---|---|---|
 | `fashn` | fashn.ai's try-on API | your photo and garments, to a third party |
+| `fashn-local` | [FASHN VTON 1.5](https://github.com/Wilbus/fashn-vton-1.5-server) on a GPU box of your own | nothing — it stays on your LAN |
 | `chatgpt` | OpenAI image editing, reusing `OPENAI_API_KEY` | the same, to OpenAI |
 | `comfyui:<name>` | one entry per workflow on your own ComfyUI box | photo and garments to that host |
 
@@ -168,6 +169,28 @@ covers this closet's whole category set — `tryon-v1.6` does tops, bottoms and
 one-pieces, so a hat or a pair of shoes has nowhere to go. If you switch models,
 the chain knows what the model can wear and skips the rest rather than producing
 nonsense.
+
+**`fashn-local` is the same model family as `fashn`, self-hosted**, which is why
+it sits directly after it: the hosted tier still wins when its key is set, and
+this catches the fall instead of OpenAI. It is the only tier that sends your
+photograph nowhere. Two things follow from its API taking exactly one garment per
+call:
+
+- It wears **tops and bottoms only** — its categories are tops, bottoms and
+  one-pieces, so a hat or a pair of shoes is reported as skipped rather than
+  failing the outfit, the same way `tryon-v1.6` is handled.
+- An outfit costs **one pass per garment** even under `TRYON_STRATEGY=sheet`,
+  because a whole-outfit sheet has no single category to be sent as. Reckon on
+  ~40s a pass at 30 timesteps on an RTX 3090.
+
+It also defaults to `FASHN_LOCAL_SEGMENTATION_FREE=false`, unlike the server
+itself. Left on, whatever you are wearing in the photo is never masked out, and a
+garment that covers less than the one it replaces — shorts over trousers — comes
+back with the trouser legs still showing. A closet cannot know in advance which
+case a swap is, so it masks.
+
+> That server has no authentication of any kind. Anything that can reach it can
+> use it, and it will be receiving photographs of you.
 
 **`chatgpt` sends `input_fidelity=high`**, which exists to hold faces and logos
 through an edit — the thing that otherwise goes wrong.

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -32,8 +33,30 @@ log = logging.getLogger(__name__)
 FRONTEND_DIST = Path(__file__).parent / "static"
 
 
+def configure_logging(level: str) -> None:
+    """Give the root logger a handler so the app's own lines are not thrown away.
+
+    Uvicorn's logging config covers the `uvicorn.*` loggers and nothing else, so
+    an app that never configures logging falls back to logging's last-resort
+    handler: WARNING and above, to stderr, with no timestamp or logger name.
+    Every INFO line -- which providers came up, what the data dir is -- is
+    silently dropped, and `docker compose logs` shows a container that looks
+    like it booted without saying anything.
+
+    basicConfig is deliberate rather than a dictConfig: it is a no-op when the
+    root logger already has handlers, which leaves pytest's capture and any
+    embedding application in charge of their own logging.
+    """
+    logging.basicConfig(
+        level=level.upper(),
+        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        stream=sys.stdout,
+    )
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or get_settings()
+    configure_logging(settings.log_level)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -80,10 +103,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             log.error(
                 "virtual try-on is unavailable: no provider is configured. Set "
-                "FASHN_API_KEY or OPENAI_API_KEY, or point COMFYUI_URL at a "
-                "ComfyUI server and add a workflow to %s",
+                "FASHN_API_KEY, FASHN_LOCAL_URL or OPENAI_API_KEY, or point "
+                "COMFYUI_URL at a ComfyUI server and add a workflow to %s",
                 settings.tryon_workflow_dir,
             )
+        # Name the tiers that were set up and still cannot run, with the reason.
+        # A workflow exported in the UI format or a URL missing its scheme is
+        # otherwise invisible until it fails a render, which is the expensive
+        # place to discover a typo.
+        for key in app.state.tryon_chain.order:
+            provider = app.state.tryon_chain.providers.get(key)
+            if provider is None:
+                # A key nobody registers is otherwise dropped in silence, which
+                # looks exactly like the provider being tried and losing: an
+                # image built before the provider existed, or a typo.
+                log.warning(
+                    "try-on provider %s is listed in TRYON_PROVIDER_PRIORITY but "
+                    "no such provider exists; it is being ignored",
+                    key,
+                )
+                continue
+            if provider.available():
+                continue
+            if reason := provider.unavailable_reason():
+                log.warning("try-on provider %s is unavailable: %s", key, reason)
         run_housekeeping(app.state.db, app.state.storage, settings.draft_ttl_hours)
 
         try:

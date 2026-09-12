@@ -7,6 +7,8 @@ leaves", and that is worth asserting rather than trusting.
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 
 import httpx
@@ -20,6 +22,8 @@ from digicloset.imaging.providers.comfyui_tryon import (
     PERSON_TOKEN,
     discover,
 )
+from digicloset.imaging.providers.fashn_local_tryon import FashnLocalTryOnProvider
+from digicloset.imaging.providers.fashn_tryon import _decode
 from digicloset.imaging.tryon import (
     UNAVAILABLE,
     Garment,
@@ -244,11 +248,12 @@ def test_the_configured_order_is_honoured(tmp_path):
             data_dir=tmp_path,
             debug=True,
             fashn_api_key="k",
+            fashn_local_url="http://gpu:9000",
             openai_api_key="k",
             comfyui_url="http://comfy:8188",
         )
     )
-    assert chain.names() == ["fashn", "chatgpt", "comfyui:idm"]
+    assert chain.names() == ["fashn", "fashn-local", "chatgpt", "comfyui:idm"]
 
 
 def test_fashn_v1_6_declares_it_cannot_wear_hats(tmp_path):
@@ -277,6 +282,182 @@ def test_a_blank_workflow_dir_falls_back_to_the_data_dir(tmp_path, monkeypatch):
 def test_the_workflow_dir_can_be_moved(tmp_path, monkeypatch):
     monkeypatch.setenv("COMFYUI_TRYON_WORKFLOW_DIR", str(tmp_path / "elsewhere"))
     assert Settings(data_dir=tmp_path, debug=True).tryon_workflow_dir == tmp_path / "elsewhere"
+
+
+# --- the local GPU tier ----------------------------------------------------
+
+
+class RecordingLocal(FashnLocalTryOnProvider):
+    """The real render loop with only the HTTP call replaced.
+
+    Subclassing rather than faking a transport keeps the thing under test --
+    what gets sent, in what order, and what is fed forward -- in plain sight.
+    """
+
+    def __init__(self, **kwargs):
+        super().__init__(base_url="http://gpu:9000", **kwargs)
+        self.calls: list[dict] = []
+
+    def _wear(self, client, person, garment, request):
+        worn = Image.new("RGB", (8, 8))
+        self.calls.append({"category": garment.category, "person": person, "returned": worn})
+        return worn
+
+
+def _dressed() -> TryOnRequest:
+    return TryOnRequest(
+        person=Image.new("RGB", (60, 80), (200, 200, 200)),
+        garments=[
+            Garment(Category.TOP, "Navy Top", Image.new("RGBA", (10, 10))),
+            Garment(Category.BOTTOM, "Grey Jeans", Image.new("RGBA", (10, 10))),
+        ],
+        prompt="wear it",
+    )
+
+
+def test_a_url_is_all_the_local_server_needs(tmp_path):
+    chain = build_tryon_chain(
+        Settings(data_dir=tmp_path, debug=True, fashn_local_url="http://gpu:9000")
+    )
+    assert chain.names() == ["fashn-local"]
+
+
+def test_the_local_server_declares_it_cannot_wear_hats(tmp_path):
+    """Its category field takes tops, bottoms or one-pieces and nothing else, so
+    a hat routed to it would come back as nonsense."""
+    chain = build_tryon_chain(
+        Settings(data_dir=tmp_path, debug=True, fashn_local_url="http://gpu:9000")
+    )
+    supports = chain.providers["fashn-local"].supports
+    assert Category.HAT not in supports and Category.SHOES not in supports
+    assert Category.TOP in supports and Category.BOTTOM in supports
+
+
+def test_a_url_without_a_scheme_is_reported_not_left_to_fail_later():
+    """httpx only objects when it builds a request, so host:port with the scheme
+    left off would report healthy at startup and in /api/health and then fail
+    every render. Catch it where the mistake is."""
+    provider = FashnLocalTryOnProvider("192.168.0.194:9000")
+
+    assert provider.available() is False
+    reason = provider.unavailable_reason()
+    assert "FASHN_LOCAL_URL" in reason and "http://" in reason
+
+    assert FashnLocalTryOnProvider("http://192.168.0.194:9000").available() is True
+    assert FashnLocalTryOnProvider("https://gpu.lan:9000").available() is True
+
+
+def test_a_misconfigured_url_keeps_it_out_of_the_chain(tmp_path):
+    """Dropping off the chain is the point: the next provider gets a turn."""
+    chain = build_tryon_chain(
+        Settings(data_dir=tmp_path, debug=True, fashn_local_url="192.168.0.194:9000")
+    )
+    assert chain.names() == []
+
+
+def test_being_switched_off_is_not_a_misconfiguration(tmp_path):
+    """Dormant is the default for every tier, so it must not warn about itself.
+    Only something that was set up and is broken has a reason to give."""
+    chain = build_tryon_chain(Settings(data_dir=tmp_path, debug=True))
+    assert chain.providers["fashn-local"].unavailable_reason() is None
+    assert chain.providers["fashn"].unavailable_reason() is None
+    assert chain.providers["chatgpt"].unavailable_reason() is None
+
+
+def test_one_call_per_garment_innermost_first():
+    """The API takes one garment per call, so an outfit is a chain of passes --
+    and each pass must be handed the *previous pass's output* as its person. Wear
+    them both against the original photo instead and the second silently undoes
+    the first."""
+    provider = RecordingLocal()
+
+    result = provider.render(_dressed())
+
+    assert [c["category"] for c in provider.calls] == [Category.BOTTOM, Category.TOP]
+    assert provider.calls[1]["person"] is provider.calls[0]["returned"]
+    assert result is provider.calls[-1]["returned"]
+
+
+def test_the_sheet_is_ignored():
+    """A sheet is the whole outfit on one canvas and `category` is singular, so
+    sending it would ask the model to wear every garment on the torso."""
+    request = _dressed()
+    with_sheet = TryOnRequest(
+        person=request.person,
+        garments=request.garments,
+        prompt=request.prompt,
+        sheet=Image.new("RGB", (40, 60), (255, 255, 255)),
+    )
+    provider = RecordingLocal()
+
+    provider.render(with_sheet)
+
+    assert len(provider.calls) == 2
+
+
+def test_segmentation_free_is_off_by_default():
+    """Upstream defaults it on. A closet cannot tell whether a swap shrinks
+    coverage, and the failure it causes -- trousers visible under shorts -- is
+    worse than the body-feature preservation it buys."""
+    assert FashnLocalTryOnProvider("http://gpu:9000").segmentation_free is False
+
+
+def test_raw_base64_decodes():
+    """The local server returns bare base64, the hosted one a data: URI. One
+    decoder serves both, and this pins the half without the prefix."""
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 6), (10, 20, 30)).save(buf, format="PNG")
+    raw = base64.b64encode(buf.getvalue()).decode()
+
+    assert _decode(raw).size == (4, 6)
+
+
+# --- what startup says about a broken tier ---------------------------------
+
+
+def _boot(tmp_path, caplog, **kwargs):
+    from fastapi.testclient import TestClient
+
+    from digicloset.main import create_app
+
+    settings = Settings(data_dir=tmp_path, debug=True, bg_provider_priority="opencv", **kwargs)
+    with caplog.at_level("WARNING"), TestClient(create_app(settings)):
+        pass
+    return caplog.text
+
+
+def test_a_ui_format_export_is_named_at_startup(tmp_path, caplog):
+    """README and .env.example both promise this by name. It has to be true."""
+    _write_workflow(tmp_path / "workflows" / "tryon" / "ui-export.json", tokens=())
+
+    text = _boot(tmp_path, caplog, comfyui_url="http://comfy:8188")
+
+    assert "try-on provider comfyui:ui-export is unavailable" in text
+    assert "Save (API Format)" in text
+
+
+def test_a_url_missing_its_scheme_is_named_at_startup(tmp_path, caplog):
+    text = _boot(tmp_path, caplog, fashn_local_url="192.168.0.194:9000")
+
+    assert "try-on provider fashn-local is unavailable" in text
+    assert "scheme" in text
+
+
+def test_a_key_no_provider_answers_to_is_named(tmp_path, caplog):
+    """The chain skips unknown keys, so a stale image or a typo is invisible --
+    indistinguishable from the provider being tried and failing."""
+    text = _boot(tmp_path, caplog, tryon_provider_priority="fashn,nonesuch,chatgpt")
+
+    assert "try-on provider nonesuch is listed in TRYON_PROVIDER_PRIORITY" in text
+
+
+def test_an_untouched_install_warns_about_no_tier_in_particular(tmp_path, caplog):
+    """The empty-chain error covers it. Naming four dormant tiers on every boot
+    is noise, and noise is what stops the real line being read."""
+    text = _boot(tmp_path, caplog)
+
+    # Not `"is unavailable"`: the empty-chain error owns that phrase.
+    assert "try-on provider" not in text
 
 
 # --- error messages --------------------------------------------------------
